@@ -2,6 +2,7 @@ import { chooseLoadBalancedEnvironment } from '../vendor/load-balancing.ts';
 
 export function choosePlacement(input, preferences, hosts, localId, now = Date.now()) {
   if (!preferences.loadBalancingEnabled) return { status: 'disabled', reason: 'T3 automatic load balancing is disabled in the saved client preferences.' };
+  const remoteWorktreesSupported = hosts.some(host => host.environmentId === localId && !host.error && host.remoteDelegatedWorktrees === true);
   const candidates = hosts.map(host => {
     const weight = preferences.loadBalancingWeights[host.environmentId] ?? 50;
     const projects = host.projects?.filter(p => p.repository === input.repository) ?? [];
@@ -13,8 +14,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     if (!reason && !project) reason = projects.length > 1 ? 'ambiguous project matches' : 'repository not registered';
     if (!reason && (!provider || !enabled || !provider.installed || provider.status === 'error' || provider.auth === 'unauthenticated' || provider.availability === 'unavailable')) reason = 'provider not eligible';
     if (!reason && !provider.models.includes(input.model)) reason = 'requested model not advertised';
-    // shortcut: current T3 remote delegation cannot isolate worktrees; remove after upstream support is verified.
-    if (!reason && input.isolation === 'worktree' && host.environmentId !== localId) reason = 'remote worktree delegation unsupported';
+    if (!reason && input.isolation === 'worktree' && host.environmentId !== localId && !remoteWorktreesSupported) reason = 'sending T3 server does not advertise remote worktree delegation';
     const eligible = !reason && chooseLoadBalancedEnvironment([{ ...host, weight }], now) !== null;
     return { ...host, project, weight, eligible, reason: reason ?? (eligible ? null : 'resource reading stale, unavailable, or over T3 CPU/memory thresholds') };
   });

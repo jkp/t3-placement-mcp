@@ -96,14 +96,18 @@ T3 environment for the returned `environmentId` to work in `delegate_task`.
 - This is an advisory snapshot, not a scheduler or capacity reservation. Concurrent
   calls can choose the same machine. Keep the coordinator's WIP ceiling and stagger
   launch decisions; the result is not a global admission-control guarantee.
-- Remote `isolation: "worktree"` is currently rejected by T3. This adapter excludes
-  remote hosts for those requests. `shared` uses the existing checkout: suitable
-  for controlled read-only work, not concurrent independent builders. A review
-  that checks out a branch, installs dependencies or writes test artifacts may
-  also require isolation; do not silently classify it as read-only.
+- Remote `isolation: "worktree"` requires the **sending** T3 server to advertise
+  `environment.capabilities.remoteDelegatedWorktrees: true`. Stock Nightly
+  `0.1.11-nightly.20261117.4825` does not; the qualified local patch does. The
+  destination must already contain the parent's exact commit. A missing commit
+  fails the launch; uncommitted parent edits are not transferred.
+- `shared` uses the existing checkout. Use it only when that access is acceptable;
+  reviews that change branches, dependencies or test artifacts can need worktrees.
 - This adapter uses T3 HTTP/RPC internals. The checked build is
   `0.1.11-nightly.20261117.4825`. Requalify after T3 upgrades. An unavailable host,
   malformed response, expired credential or unsupported API excludes that host.
+- Remote collection needs working noninteractive SSH. A locked 1Password SSH
+  agent can make a read time out; the host is excluded until access recovers.
 - Host metadata collection includes T3's shell snapshot and provider configuration,
   but only project identity, provider eligibility and host resource data leave the
   collector. Credentials and conversation content are not returned or logged.
@@ -122,3 +126,22 @@ HTTP/WebSocket server; an MCP client exercises the actual stdio server process a
 verifies that a preference change takes effect without restarting it. Live reads
 on the laptop and Orchestra additionally proved the API and credential paths.
 No delegated agent was launched during qualification.
+
+## Qualified remote-worktree candidate
+
+The T3 patch is on `feat/remote-delegate-isolation` in
+`/Users/example/Development/opensource/t3code-worktrees/remote-delegate-isolation`,
+based on the installed Nightly source `cd9c39fe3c25` and adapted from
+[glouno's patch](https://github.com/glouno/t3code/commit/0ef1c6d31e3e0864556d7b76663ad536305f443a).
+The adapter enables remote builders only after observing the capability from the
+coordinator's own server. A destination's capability alone is insufficient.
+
+The candidate app is in `.local/T3 Code (Remote Worktrees).app`. It reuses the
+installed Nightly desktop and client assets, replaces its server bundle, and is
+locally signed. The installed app is unchanged. Switching requires restarting
+T3; no running coordinator has been switched. Vendor signing and passkey
+entitlements are not retained in this local candidate; desktop sign-in and
+passkey flows have not been qualified. An app update can remove the local patch.
+
+[Qualification evidence](docs/remote-worktree-qualification.md) records the live
+two-host check and its limits.

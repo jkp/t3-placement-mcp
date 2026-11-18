@@ -52,7 +52,7 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
     const shell = await request('/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true');
     const resources = await rpc(socket, '1', 'server.getHostResources');
     return {
-      environmentId: config.environment.environmentId, label: config.hostname, serverVersion: runtime.serverVersion, resources,
+      environmentId: config.environment.environmentId, remoteDelegatedWorktrees: config.environment.capabilities?.remoteDelegatedWorktrees === true, label: config.hostname, serverVersion: runtime.serverVersion, resources,
       projects: shell.projects.filter(p => p.archivedAt === null).map(p => ({ id: p.id, repository: p.repositoryIdentity?.canonicalKey })),
       providers: config.providers.map(p => ({ instanceId: p.instanceId, enabled: p.enabled, installed: p.installed, status: p.status, auth: p.auth?.status, availability: p.availability, models: p.models.flatMap(m => [m.slug, ...(m.aliases ?? [])]) })),
       projectOverrides: Object.fromEntries(Object.entries(config.settings.projectSettingsOverrides).map(([id, value]) => [id, { providerInstances: Object.fromEntries(Object.entries(value.providerInstances ?? {}).map(([key, v]) => [key, { enabled: v.enabled }])) }])),

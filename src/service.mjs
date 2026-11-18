@@ -9,7 +9,7 @@ import { choosePlacement } from './placement.mjs';
 export const inputSchema = z.object({
   repository: z.string().min(1).describe('Exact T3 repository canonical key, e.g. github.com/supertest-ai/supertest'),
   providerInstanceId: z.string().min(1), model: z.string().min(1),
-  isolation: z.enum(['shared', 'worktree']).describe('worktree excludes remote hosts until T3 supports remote isolated delegation; shared is suitable only when existing-checkout access is acceptable'),
+  isolation: z.enum(['shared', 'worktree']).describe('worktree requires the sending T3 server to advertise remote isolated delegation; shared uses an existing checkout'),
 });
 const configSchema = z.object({
   preferencesFile: z.string().min(1), localEnvironmentId: z.string().min(1),
@@ -41,7 +41,8 @@ export async function choose(input, configPath = process.env.T3_PLACEMENT_CONFIG
   const preferences = preferencesSchema.parse(JSON.parse(await readFile(config.preferencesFile, 'utf8')));
   if (!preferences.loadBalancingEnabled) return choosePlacement(input, preferences, [], config.localEnvironmentId);
   const hosts = await Promise.all(config.hosts.map(async host => {
-    if ((preferences.loadBalancingWeights[host.environmentId] ?? 50) === 0) return { ...host, error: 'manual-only weight' };
+    // The sender capability is needed even when its own weight excludes local work.
+    if ((preferences.loadBalancingWeights[host.environmentId] ?? 50) === 0 && !(input.isolation === 'worktree' && host.environmentId === config.localEnvironmentId)) return { ...host, error: 'manual-only weight' };
     try {
       const snapshot = host.ssh ? await collectRemote(host) : await collectLocal(host);
       if (snapshot.environmentId !== host.environmentId) throw new Error('Host identity does not match configuration');
