@@ -1,9 +1,6 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-const exec = promisify(execFile);
 
 async function rpc(socket, id, tag) {
   return new Promise((resolve, reject) => {
@@ -24,12 +21,15 @@ async function rpc(socket, id, tag) {
   });
 }
 
-export async function collectLocal({ cli = join(homedir(), '.t3/bin/t3'), baseDir = join(homedir(), '.t3') } = {}) {
-  const run = args => exec(cli, args, { env: { ...process.env, T3CODE_HOME: baseDir }, timeout: 30000, maxBuffer: 1024 * 1024 });
+export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3') } = {}) {
   const runtime = JSON.parse(await readFile(join(baseDir, 'userdata/server-runtime.json'), 'utf8'));
   const origin = new URL(runtime.origin);
   if (origin.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)) throw new Error('T3 runtime must name a loopback HTTP origin');
-  const session = JSON.parse((await run(['auth', 'session', 'issue', '--scope', 'orchestration:read', '--ttl', '2m', '--label', 't3-placement-mcp', '--json'])).stdout);
+  if (!sessionFile) throw new Error('A dedicated read-only session file is required');
+  const permissions = await stat(sessionFile);
+  if ((permissions.mode & 0o077) !== 0 || permissions.uid !== process.getuid()) throw new Error('The read-only session file must be owned by this user with mode 0600');
+  const session = JSON.parse(await readFile(sessionFile, 'utf8'));
+  if (session.scopes?.length !== 1 || session.scopes[0] !== 'orchestration:read' || typeof session.token !== 'string' || !session.token || !(Date.parse(session.expiresAt) > Date.now())) throw new Error('A valid, unexpired read-only session is required');
   let socket;
   try {
     const headers = { Authorization: 'Bearer ' + session.token, 'x-t3-orchestration-protocol': '2' };
@@ -52,11 +52,10 @@ export async function collectLocal({ cli = join(homedir(), '.t3/bin/t3'), baseDi
     return {
       environmentId: config.environment.environmentId, label: config.hostname, serverVersion: runtime.serverVersion, resources,
       projects: shell.projects.filter(p => p.archivedAt === null).map(p => ({ id: p.id, repository: p.repositoryIdentity?.canonicalKey })),
-      providers: config.providers.map(p => ({ instanceId: p.instanceId, enabled: p.enabled, installed: p.installed, status: p.status, auth: p.auth?.status, availability: p.availability, models: p.models.map(m => m.id) })),
+      providers: config.providers.map(p => ({ instanceId: p.instanceId, enabled: p.enabled, installed: p.installed, status: p.status, auth: p.auth?.status, availability: p.availability, models: p.models.flatMap(m => [m.slug, ...(m.aliases ?? [])]) })),
       projectOverrides: Object.fromEntries(Object.entries(config.settings.projectSettingsOverrides).map(([id, value]) => [id, { providerInstances: Object.fromEntries(Object.entries(value.providerInstances ?? {}).map(([key, v]) => [key, { enabled: v.enabled }])) }])),
     };
   } finally {
     socket?.close();
-    await run(['auth', 'session', 'revoke', session.sessionId]);
   }
 }
