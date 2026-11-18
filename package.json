@@ -3,12 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=25" },
+  "engines": {
+    "node": ">=25"
+  },
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "start": "node src/server.mjs",
     "choose": "node src/cli.mjs"
   },
-  "dependencies": {},
-  "devDependencies": {}
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "ws": "8.23.0"
+  }
 }
