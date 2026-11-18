@@ -29,3 +29,8 @@ test('integration: rejects expired or overprivileged credentials before connecti
     await assert.rejects(collectLocal({ sessionFile: f.sessionFile, baseDir: f.root }), /read-only session/);
   }
 });
+
+test('integration: verifies server-granted scopes rather than trusting credential-file metadata', async t => {
+  const f = await fixture(t, { actualScopes: ['orchestration:read', 'filesystem:write'] });
+  await assert.rejects(collectLocal({ sessionFile: f.sessionFile, baseDir: f.root }), /read-only session/);
+});

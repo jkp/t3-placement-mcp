@@ -4,12 +4,13 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-export async function fixture(t, { failConfig = false } = {}) {
+export async function fixture(t, { failConfig = false, actualScopes = ['orchestration:read'] } = {}) {
   const root = await mkdtemp(join(tmpdir(), 't3-placement-'));
   const server = createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer synthetic-token') { res.writeHead(401); res.end(); return; }
     res.setHeader('content-type', 'application/json');
-    if (req.url === '/api/auth/websocket-ticket/rpc') res.end(JSON.stringify({ ticket: 'synthetic-ticket' }));
+    if (req.url === '/api/auth/session') res.end(JSON.stringify({ authenticated: true, scopes: actualScopes }));
+    else if (req.url === '/api/auth/websocket-ticket/rpc') res.end(JSON.stringify({ ticket: 'synthetic-ticket' }));
     else if (req.url.startsWith('/api/orchestration/shell')) res.end(JSON.stringify({ projects: [{ id: 'project', archivedAt: null, repositoryIdentity: { canonicalKey: 'github.com/example/app' } }] }));
     else { res.writeHead(404); res.end('{}'); }
   });
