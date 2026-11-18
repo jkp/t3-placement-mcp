@@ -48,7 +48,7 @@ export async function choose(input, configPath = process.env.T3_PLACEMENT_CONFIG
       resourcesSchema.parse(snapshot.resources);
       return { ...snapshot, label: host.label, receivedAt: Date.now() };
     } catch (error) {
-      return { environmentId: host.environmentId, label: host.label, error: error instanceof z.ZodError ? 'Invalid T3 resource snapshot' : error.code ? 'T3 state or credential file unavailable' : error.message };
+      return { environmentId: host.environmentId, label: host.label, error: error instanceof z.ZodError ? 'Invalid T3 resource snapshot' : typeof error.code === 'string' ? 'T3 state or credential file unavailable' : error.message };
     }
   }));
   return choosePlacement(input, preferences, hosts, config.localEnvironmentId);

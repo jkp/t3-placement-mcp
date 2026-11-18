@@ -38,6 +38,8 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
       if (!response.ok) throw new Error('T3 read failed: HTTP ' + response.status);
       return response.json();
     };
+    const authenticated = await request('/api/auth/session');
+    if (!authenticated.authenticated || authenticated.scopes?.length !== 1 || authenticated.scopes[0] !== 'orchestration:read') throw new Error('T3 must verify a dedicated read-only session');
     const ticket = await request('/api/auth/websocket-ticket/rpc', 'POST');
     const url = new URL('/ws', origin); url.protocol = 'ws:'; url.searchParams.set('orchestrationProtocol', '2'); url.searchParams.set('wsTicket', ticket.ticket);
     socket = new WebSocket(url);
