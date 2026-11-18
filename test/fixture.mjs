@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-export async function fixture(t, { failConfig = false, actualScopes = ['orchestration:read'] } = {}) {
+export async function fixture(t, { failConfig = false, actualScopes = ['orchestration:read'], environmentId = 'local', capabilities = {} } = {}) {
   const root = await mkdtemp(join(tmpdir(), 't3-placement-'));
   const server = createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer synthetic-token') { res.writeHead(401); res.end(); return; }
@@ -21,7 +21,7 @@ export async function fixture(t, { failConfig = false, actualScopes = ['orchestr
   });
   ws.on('connection', socket => socket.on('message', data => {
     const request = JSON.parse(String(data));
-    const config = { environment: { environmentId: 'local' }, hostname: 'test', providers: [{ instanceId: 'claudeAgent', enabled: true, installed: true, status: 'ready', auth: { status: 'authenticated' }, models: [{ slug: 'opus', aliases: ['opus-alias'] }] }], settings: { projectSettingsOverrides: {} } };
+    const config = { environment: { environmentId, capabilities }, hostname: 'test', providers: [{ instanceId: 'claudeAgent', enabled: true, installed: true, status: 'ready', auth: { status: 'authenticated' }, models: [{ slug: 'opus', aliases: ['opus-alias'] }] }], settings: { projectSettingsOverrides: {} } };
     const value = request.tag === 'server.getConfig' ? config : { sampledAt: Date.now(), cpuUtilization: .1, cpuCount: 8, availableMemoryBytes: 50, totalMemoryBytes: 100 };
     socket.send(JSON.stringify({ _tag: 'Exit', requestId: request.id, exit: failConfig && request.tag === 'server.getConfig' ? { _tag: 'Failure' } : { _tag: 'Success', value } }));
   }));

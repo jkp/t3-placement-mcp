@@ -46,3 +46,12 @@ test('rejects ambiguous duplicate project matches', () => {
   const h = host('remote', 0); h.projects.push({ id: 'other', repository: input.repository });
   assert.equal(choosePlacement(input, prefs, [h], 'local', 1000).status, 'unavailable');
 });
+
+ test('remote worktrees require the sending server capability, not the destination capability', () => {
+  const worktree = { ...input, isolation: 'worktree' };
+  const remote = host('remote', 0, { remoteDelegatedWorktrees: true });
+  assert.equal(choosePlacement(worktree, prefs, [host('local', .99), remote], 'local', 1000).status, 'unavailable');
+  const result = choosePlacement(worktree, prefs, [host('local', .99, { remoteDelegatedWorktrees: true }), remote], 'local', 1000);
+  assert.equal(result.target?.environmentId, 'remote');
+  assert.equal(result.isolation, 'worktree');
+});
