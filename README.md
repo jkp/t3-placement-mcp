@@ -29,7 +29,7 @@ Runs ONE shared placement process on a loopback address (`T3_PLACEMENT_HTTP_HOST
 tailscale serve --bg --https=9449 http://127.0.0.1:9449
 ```
 
-Set `T3_PLACEMENT_ALLOWED_HOSTS=desktop.example.ts.net` so `Host` header DNS-rebinding checks permit the tailnet hostname. Running one shared HTTP server on the desktop host (where `client-settings.json` lives) lets coordinators on both desktop and headless hosts share one `reservations.json` file and one set of client weights without duplicating `client-settings.json`.
+Set `T3_PLACEMENT_ALLOWED_HOSTS=laptop.example.ts.net` so `Host` header DNS-rebinding checks permit the tailnet hostname. Running one shared HTTP server on the desktop host (where `client-settings.json` lives) lets coordinators on both desktop and headless hosts share one `reservations.json` file and one set of client weights without duplicating `client-settings.json`.
 
 ## Configuration
 

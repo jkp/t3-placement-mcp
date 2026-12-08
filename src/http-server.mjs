@@ -10,7 +10,7 @@ import {
 } from '@modelcontextprotocol/server';
 import { createPlacementServer } from './mcp-server.mjs';
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
 async function readBodyLimited(req, maxBytes) {
   const declared = Number(req.headers['content-length']);
@@ -55,7 +55,18 @@ async function writeWebResponse(res, webRes) {
       const { done, value } = await reader.read();
       if (done) break;
       if (!res.write(value)) {
-        await new Promise(resolve => res.once('drain', resolve));
+        await new Promise(resolve => {
+          const done = () => {
+            res.off('drain', done);
+            res.off('close', done);
+            res.off('error', done);
+            resolve();
+          };
+          res.once('drain', done);
+          res.once('close', done);
+          res.once('error', done);
+        });
+        if (res.destroyed) break;
       }
     }
   } finally {
@@ -65,8 +76,8 @@ async function writeWebResponse(res, webRes) {
 }
 
 export async function startHttpServer({
-  host = process.env.T3_PLACEMENT_HTTP_HOST ?? '127.0.0.1',
-  port = Number(process.env.T3_PLACEMENT_HTTP_PORT ?? 9449),
+  host = process.env.T3_PLACEMENT_HTTP_HOST?.trim() || '127.0.0.1',
+  port = process.env.T3_PLACEMENT_HTTP_PORT?.trim() ? Number(process.env.T3_PLACEMENT_HTTP_PORT) : 9449,
   configPath = process.env.T3_PLACEMENT_CONFIG,
   allowedHosts = (process.env.T3_PLACEMENT_ALLOWED_HOSTS ?? '')
     .split(',')
@@ -74,8 +85,12 @@ export async function startHttpServer({
     .filter(Boolean),
   maxRequestBodySize = DEFAULT_MAX_REQUEST_BODY_SIZE,
 } = {}) {
-  if (!LOOPBACK_HOSTS.has(host)) {
+  const normalizedHost = host === '[::1]' ? '::1' : host;
+  if (!LOOPBACK_HOSTS.has(normalizedHost)) {
     throw new Error(`t3-placement HTTP server must bind to a loopback address, got ${host}`);
+  }
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid HTTP port: ${port}`);
   }
 
   const permittedHostnames = [...new Set([...localhostAllowedHostnames(), ...allowedHosts])];
@@ -154,7 +169,7 @@ export async function startHttpServer({
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, host, () => {
+    server.listen(port, normalizedHost, () => {
       server.off('error', reject);
       resolve();
     });

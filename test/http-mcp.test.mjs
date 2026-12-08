@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -65,7 +65,7 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
     host: '127.0.0.1',
     port: 0,
     configPath,
-    allowedHosts: ['desktop.example.ts.net'],
+    allowedHosts: ['laptop.example.ts.net'],
   });
   t.after(() => httpServer.close());
 
@@ -75,6 +75,17 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
   const healthJson = await health.json();
   assert.equal(healthJson.ok, true);
   assert.equal(healthJson.service, 't3-placement');
+
+  // Disallowed Host header must be rejected (403).
+  const badHostStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { host: '127.0.0.1', port: httpServer.port, path: '/mcp', method: 'POST', headers: { host: 'evil.example:9449', 'content-type': 'application/json' } },
+      res => { res.resume(); resolve(res.statusCode); },
+    );
+    req.on('error', reject);
+    req.end('{}');
+  });
+  assert.equal(badHostStatus, 403);
 
   // Cross-origin browser request must be rejected (403).
   const badOrigin = await fetch(httpServer.url, {
@@ -97,7 +108,23 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
     'release_delegate_placement',
   ]);
 
-  // Coordinator running on orchestra calls the shared server on tkol -> selects orchestra with dispatchVia='delegate_task'.
+  // Omitting senderEnvironmentId evaluates relative to server localEnvironmentId ('tkol') -> landing on orchestra returns sub_coordinator.
+  const fromDefault = (await client.callTool({
+    name: 'choose_delegate_environment',
+    arguments: {
+      repository: 'github.com/example/app',
+      providerInstanceId: 'claudeAgent',
+      model: 'opus',
+      isolation: 'worktree',
+      dispatchMode: 'sub_coordinator',
+      reserve: false,
+    },
+  })).structuredContent;
+  assert.equal(fromDefault.status, 'selected');
+  assert.equal(fromDefault.target.environmentId, 'orchestra');
+  assert.equal(fromDefault.dispatchVia, 'sub_coordinator');
+
+  // Passing senderEnvironmentId='orchestra' evaluates relative to orchestra -> landing on orchestra returns delegate_task.
   const fromOrch = (await client.callTool({
     name: 'choose_delegate_environment',
     arguments: {

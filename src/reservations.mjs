@@ -47,11 +47,12 @@ async function acquireFileLock(lockPath, { staleMs = DEFAULT_LOCK_STALE_MS, wait
       };
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
-      // Check for stale lock from a crashed process.
+      // Check for stale lock from a crashed process (rename atomically before unlink to avoid deleting a concurrent winner's lock).
       try {
         const info = await stat(lockPath);
         if (Date.now() - info.mtimeMs > staleMs) {
-          await unlink(lockPath).catch(() => {});
+          const stalePath = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
+          await rename(lockPath, stalePath).then(() => unlink(stalePath).catch(() => {})).catch(() => {});
           continue;
         }
       } catch (statError) {
