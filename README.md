@@ -1,9 +1,17 @@
 # T3 placement MCP
 
-A local, read-only stdio MCP server returning a `delegate_task.target` recommendation.
-It reads T3's saved client weights on every call, queries T3's own resource API on each
-configured host, and uses T3's original selection function. It never launches agents,
-changes preferences, reserves capacity, or edits checkouts.
+A local stdio MCP server returning a `delegate_task` / `sub_coordinator` target recommendation.
+It reads T3's saved client weights on every call, caches slow-changing T3 project/provider eligibility
+(supporting direct tailnet HTTPS origins with no SSH dependency), scores hosts from live `nicely`
+CPU/RAM/queue telemetry (`GET /v1/status`) minus decaying pending CPU/MB reservations (falling back
+to T3's `chooseLoadBalancedEnvironment` when `nicely` is not configured), and never launches agents,
+changes preferences, or edits checkouts.
+
+## Tools
+
+- `choose_delegate_environment` — returns `selected`, `disabled`, or `unavailable` (with `retryAfterSeconds` when capacity-blocked). Optional inputs: `workload` (`build` | `light`), `hostAffinity` (`any` | `local`), `dispatchMode` (`delegate_task` | `sub_coordinator`), `reserve` (`boolean`).
+- `confirm_delegate_placement` — binds a launched `threadId` to a `reservationId` so the pending CPU/MB estimate auto-releases as soon as `nicely` reports that `threadId` in `active_threads`.
+- `release_delegate_placement` — releases a pending reservation early if a planned launch is aborted.
 
 ## Run
 

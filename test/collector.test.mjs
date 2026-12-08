@@ -35,3 +35,11 @@ test('integration: verifies server-granted scopes rather than trusting credentia
   const f = await fixture(t, { actualScopes: ['orchestration:read', 'filesystem:write'] });
   await assert.rejects(collectLocal({ sessionFile: f.sessionFile, baseDir: f.root }), /read-only session/);
 });
+
+test('integration: connects directly via explicit origin without reading baseDir, and rejects remote cleartext http', async t => {
+  const f = await fixture(t);
+  const host = await collectLocal({ sessionFile: f.sessionFile, origin: f.origin });
+  assert.equal(host.environmentId, 'local');
+  assert.equal(host.projects[0].repository, 'github.com/example/app');
+  await assert.rejects(collectLocal({ sessionFile: f.sessionFile, origin: 'http://orchestra.home:3773' }), /https: or a loopback http:/);
+});

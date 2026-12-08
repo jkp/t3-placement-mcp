@@ -36,5 +36,5 @@ export async function fixture(t, { failConfig = false, actualScopes = ['orchestr
   const configPath = join(root, 'config.json');
   await writeFile(configPath, JSON.stringify({ preferencesFile: prefsPath, localEnvironmentId: 'local', hosts: [{ environmentId: 'local', label: 'test', sessionFile, baseDir: root }] }));
   t.after(async () => { for (const s of ws.clients) s.terminate(); ws.close(); await new Promise(resolve => server.close(resolve)); await rm(root, { recursive: true, force: true }); });
-  return { root, prefsPath, configPath, sessionFile };
+  return { root, prefsPath, configPath, sessionFile, origin };
 }
