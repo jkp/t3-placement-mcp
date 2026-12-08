@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import * as z from 'zod/v4';
 import { collectLocal } from './collector.mjs';
 import { fetchNicelyStatus } from './nicely.mjs';
@@ -13,10 +13,11 @@ export const inputSchema = z.object({
   providerInstanceId: z.string().min(1),
   model: z.string().min(1),
   isolation: z.enum(['shared', 'worktree']).describe('worktree requires the sending T3 server to advertise remote isolated delegation unless dispatchMode is sub_coordinator; shared uses an existing checkout'),
+  senderEnvironmentId: z.string().min(1).optional().describe('Environment ID of the calling coordinator (defaults to localEnvironmentId in server config; pass when calling a shared placement server from another host)'),
   workload: z.enum(['build', 'light']).optional().describe('Pending CPU/MB reservation profile: build (default for worktree) or light (default for shared)'),
   hostAffinity: z.enum(['any', 'local']).optional().describe('Set local when a slice depends on local unpublished commits or host-local binary assets (e.g. cached PNGs)'),
   dispatchMode: z.enum(['delegate_task', 'sub_coordinator']).optional().describe('delegate_task (default) enforces T3 remote worktree capability; sub_coordinator permits routing remote worktree slices via a snoozed sub:<initiative>/<host> worker pool'),
-  reserve: z.boolean().optional().describe('Record a decaying pending CPU/MB reservation on the selected host (defaults to true when reservationsFile or nicelyStatusUrl is configured)'),
+  reserve: z.boolean().optional().describe('Record a decaying pending CPU/MB reservation on the selected host (defaults to true when reservationsFile or nicelyStatusUrl is configured). Existing reservations are still read even when false.'),
 });
 
 export const confirmInputSchema = z.object({
@@ -39,6 +40,7 @@ const configSchema = z.object({
   localEnvironmentId: z.string().min(1),
   reservationsFile: z.string().min(1).nullable().optional(),
   eligibilityCacheTtlMs: z.number().int().nonnegative().optional(),
+  errorCacheTtlMs: z.number().int().nonnegative().optional(),
   workloadEstimates: z.object({
     build: workloadEstimateSchema.optional(),
     light: workloadEstimateSchema.optional(),
@@ -49,6 +51,11 @@ const configSchema = z.object({
     maxQueueAgeS: z.number().positive().optional(),
     nicelyMaxAgeMs: z.number().int().positive().optional(),
     warnPressureFactor: z.number().positive().max(1).optional(),
+    cpuPsiWarnPct: z.number().positive().max(100).optional(),
+    cpuPsiCriticalPct: z.number().positive().max(100).optional(),
+    memPsiWarnPct: z.number().positive().max(100).optional(),
+    memPsiCriticalPct: z.number().positive().max(100).optional(),
+    t3FallbackPenalty: z.number().positive().max(1).optional(),
     retryAfterSeconds: z.number().int().positive().optional(),
   }).optional(),
   hosts: z.array(z.object({
@@ -77,26 +84,35 @@ const resourcesSchema = z.object({
 });
 
 const eligibilityCache = new Map();
-const memoryStores = new Map();
-const storeLocks = new Map();
-
-function withStoreLock(key, fn) {
-  const prev = storeLocks.get(key) ?? Promise.resolve();
-  const next = prev.then(fn, fn);
-  storeLocks.set(key, next.catch(() => {}));
-  return next;
-}
-
-function getReservationStore(configPath, reservationsFile) {
-  if (reservationsFile) return new ReservationStore(reservationsFile);
-  if (!memoryStores.has(configPath)) memoryStores.set(configPath, new ReservationStore(null));
-  return memoryStores.get(configPath);
-}
+const errorCache = new Map();
+const inFlightCollections = new Map();
 
 export function clearCaches() {
   eligibilityCache.clear();
-  memoryStores.clear();
-  storeLocks.clear();
+  errorCache.clear();
+  inFlightCollections.clear();
+}
+
+function sanitizeErrorMessage(error, fallback = 'Upstream request failed') {
+  if (!error) return fallback;
+  if (error instanceof z.ZodError) return 'Invalid payload schema';
+  if (error instanceof SyntaxError) return 'Invalid JSON response';
+  if (typeof error.code === 'string') return `I/O error (${error.code})`;
+  const msg = String(error.message ?? fallback);
+  if (msg.length > 160) return msg.slice(0, 160);
+  return msg;
+}
+
+function resolveReservationsFile(resolvedConfigPath, config) {
+  if (config.reservationsFile === null) return null;
+  if (typeof config.reservationsFile === 'string') return config.reservationsFile;
+  const anyNicely = config.hosts.some(h => Boolean(h.nicelyStatusUrl));
+  if (!anyNicely) return null;
+  return join(dirname(resolvedConfigPath), 'reservations.json');
+}
+
+function getReservationStore(reservationsFile) {
+  return reservationsFile ? new ReservationStore(reservationsFile) : null;
 }
 
 async function collectRemote(host) {
@@ -113,53 +129,120 @@ async function collectRemote(host) {
   });
 }
 
-async function collectT3Host(host, cacheTtlMs, now) {
+async function fetchFreshT3Host(host, cacheKey, eligibilityTtlMs, errorCacheTtlMs) {
+  const existing = inFlightCollections.get(cacheKey);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    try {
+      const timeoutMs = host.t3TimeoutMs ?? 20000;
+      const snapshot = host.t3Origin
+        ? await collectLocal({ sessionFile: host.sessionFile, origin: host.t3Origin, timeoutMs })
+        : host.ssh
+          ? await collectRemote(host)
+          : await collectLocal({ sessionFile: host.sessionFile, baseDir: host.baseDir, timeoutMs });
+      if (snapshot.environmentId !== host.environmentId) throw new Error('Host identity does not match configuration');
+      resourcesSchema.parse(snapshot.resources);
+      const receivedAt = Date.now();
+      const entry = { ...snapshot, label: host.label, receivedAt };
+      errorCache.delete(cacheKey);
+      if (eligibilityTtlMs > 0) {
+        // Cache ONLY slow-changing eligibility metadata (never stale resources).
+        eligibilityCache.set(cacheKey, {
+          cachedAt: receivedAt,
+          eligibility: {
+            environmentId: entry.environmentId,
+            remoteDelegatedWorktrees: entry.remoteDelegatedWorktrees,
+            label: entry.label,
+            serverVersion: entry.serverVersion,
+            projects: entry.projects,
+            providers: entry.providers,
+            projectOverrides: entry.projectOverrides,
+          },
+        });
+      }
+      return entry;
+    } catch (error) {
+      if (errorCacheTtlMs > 0) {
+        errorCache.set(cacheKey, { cachedAt: Date.now(), error });
+      }
+      throw error;
+    } finally {
+      inFlightCollections.delete(cacheKey);
+    }
+  })();
+
+  inFlightCollections.set(cacheKey, promise);
+  return promise;
+}
+
+async function collectT3Host(host, { useEligibilityCache, eligibilityTtlMs, errorCacheTtlMs, now }) {
   const cacheKey = `${host.environmentId}:${host.t3Origin ?? host.ssh ?? host.baseDir ?? ''}:${host.sessionFile}`;
-  const cached = cacheTtlMs > 0 ? eligibilityCache.get(cacheKey) : null;
-  if (cached && now - cached.cachedAt < cacheTtlMs) {
-    return cached.snapshot;
+  if (useEligibilityCache && eligibilityTtlMs > 0) {
+    const cached = eligibilityCache.get(cacheKey);
+    if (cached && now - cached.cachedAt < eligibilityTtlMs) {
+      return { ...cached.eligibility, resources: null, receivedAt: null, fromEligibilityCache: true };
+    }
   }
-  const timeoutMs = host.t3TimeoutMs ?? 20000;
-  const snapshot = host.t3Origin
-    ? await collectLocal({ sessionFile: host.sessionFile, origin: host.t3Origin, timeoutMs })
-    : host.ssh
-      ? await collectRemote(host)
-      : await collectLocal({ sessionFile: host.sessionFile, baseDir: host.baseDir, timeoutMs });
-  if (snapshot.environmentId !== host.environmentId) throw new Error('Host identity does not match configuration');
-  resourcesSchema.parse(snapshot.resources);
-  const entry = { ...snapshot, label: host.label, receivedAt: Date.now() };
-  if (cacheTtlMs > 0) eligibilityCache.set(cacheKey, { cachedAt: Date.now(), snapshot: entry });
-  return entry;
+  if (errorCacheTtlMs > 0) {
+    const cachedErr = errorCache.get(cacheKey);
+    if (cachedErr && now - cachedErr.cachedAt < errorCacheTtlMs) {
+      throw cachedErr.error;
+    }
+  }
+  return fetchFreshT3Host(host, cacheKey, eligibilityTtlMs, errorCacheTtlMs);
 }
 
 function resolveConfigPath(configPath) {
   return configPath ?? process.env.T3_PLACEMENT_CONFIG ?? join(homedir(), '.config/t3-placement-mcp/config.json');
 }
 
+async function loadConfigAndPrefs(resolvedConfigPath) {
+  const config = configSchema.parse(JSON.parse(await readFile(resolvedConfigPath, 'utf8')));
+  let preferences;
+  try {
+    preferences = preferencesSchema.parse(JSON.parse(await readFile(config.preferencesFile, 'utf8')));
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`T3 client preferences file not found at ${config.preferencesFile}. Point preferencesFile to the desktop client's client-settings.json or call a shared placement server that has it.`);
+    }
+    throw error;
+  }
+  return { config, preferences };
+}
+
 export async function choose(input, configPath) {
   const resolvedConfigPath = resolveConfigPath(configPath);
   input = inputSchema.parse(input);
-  const config = configSchema.parse(JSON.parse(await readFile(resolvedConfigPath, 'utf8')));
-  const preferences = preferencesSchema.parse(JSON.parse(await readFile(config.preferencesFile, 'utf8')));
-  if (!preferences.loadBalancingEnabled) return choosePlacement(input, preferences, [], config.localEnvironmentId);
+  const { config, preferences } = await loadConfigAndPrefs(resolvedConfigPath);
+  const senderId = input.senderEnvironmentId ?? config.localEnvironmentId;
+  if (!preferences.loadBalancingEnabled) return choosePlacement(input, preferences, [], senderId);
 
   const now = Date.now();
-  const anyNicely = config.hosts.some(h => Boolean(h.nicelyStatusUrl));
-  const shouldReserve = input.reserve ?? (Boolean(config.reservationsFile) || anyNicely);
-  const store = shouldReserve ? getReservationStore(resolvedConfigPath, config.reservationsFile) : null;
+  const reservationsFile = resolveReservationsFile(resolvedConfigPath, config);
+  const store = getReservationStore(reservationsFile);
+  const shouldReserve = Boolean(store) && (input.reserve ?? true);
+  const errorCacheTtlMs = config.errorCacheTtlMs ?? 10_000;
 
   const hosts = await Promise.all(config.hosts.map(async host => {
-    const needsSenderCap = input.isolation === 'worktree' && (input.dispatchMode ?? 'delegate_task') !== 'sub_coordinator' && host.environmentId === config.localEnvironmentId;
+    const needsSenderCap = input.isolation === 'worktree' && (input.dispatchMode ?? 'delegate_task') !== 'sub_coordinator' && host.environmentId === senderId;
     if ((preferences.loadBalancingWeights[host.environmentId] ?? 50) === 0 && !needsSenderCap) {
-      return { ...host, error: 'manual-only weight' };
+      return { ...host, nicelyConfigured: Boolean(host.nicelyStatusUrl), error: 'manual-only weight' };
     }
-    const cacheTtlMs = host.nicelyStatusUrl ? (config.eligibilityCacheTtlMs ?? 60_000) : (config.eligibilityCacheTtlMs ?? 0);
+    const hasNicely = Boolean(host.nicelyStatusUrl);
+    const eligibilityTtlMs = hasNicely ? (config.eligibilityCacheTtlMs ?? 60_000) : 0;
+
     const [t3Result, nicelyResult] = await Promise.all([
-      collectT3Host(host, cacheTtlMs, now).then(
+      collectT3Host(host, {
+        useEligibilityCache: hasNicely,
+        eligibilityTtlMs,
+        errorCacheTtlMs,
+        now,
+      }).then(
         value => ({ ok: true, value }),
         error => ({ ok: false, error }),
       ),
-      host.nicelyStatusUrl
+      hasNicely
         ? fetchNicelyStatus(host.nicelyStatusUrl).then(
             value => ({ ok: true, value: { ...value, receivedAt: Date.now() } }),
             error => ({ ok: false, error }),
@@ -172,27 +255,46 @@ export async function choose(input, configPath) {
       return {
         environmentId: host.environmentId,
         label: host.label,
-        error: error instanceof z.ZodError ? 'Invalid T3 resource snapshot' : typeof error.code === 'string' ? 'T3 state or credential file unavailable' : error.message,
+        nicelyConfigured: hasNicely,
+        error: error instanceof z.ZodError
+          ? 'Invalid T3 resource snapshot'
+          : typeof error?.code === 'string'
+            ? 'T3 state or credential file unavailable'
+            : sanitizeErrorMessage(error, 'T3 host read failed'),
       };
     }
 
-    let hostEntry = { ...t3Result.value };
+    let hostEntry = { ...t3Result.value, nicelyConfigured: hasNicely };
     if (nicelyResult) {
       if (nicelyResult.ok) {
         hostEntry.nicely = nicelyResult.value;
       } else {
-        hostEntry.nicelyError = nicelyResult.error.message;
-        // Refresh T3 resources if eligibility came from cache so T3 fallback is never stale.
-        if (cacheTtlMs > 0 && Date.now() - hostEntry.receivedAt > 10_000) {
-          try { hostEntry = { ...(await collectT3Host(host, 0, Date.now())), nicelyError: nicelyResult.error.message }; } catch {}
+        const nicelyError = sanitizeErrorMessage(nicelyResult.error, 'Nicely status unavailable');
+        hostEntry.nicelyError = nicelyError;
+        // Eligibility came from cache (no fresh T3 resources); fetch fresh T3 resources for fallback.
+        if (hostEntry.fromEligibilityCache || !hostEntry.resources) {
+          try {
+            const fresh = await collectT3Host(host, {
+              useEligibilityCache: false,
+              eligibilityTtlMs,
+              errorCacheTtlMs: 0,
+              now: Date.now(),
+            });
+            hostEntry = { ...fresh, nicelyConfigured: hasNicely, nicelyError };
+          } catch {}
         }
       }
     }
     return hostEntry;
   }));
 
-  const lockKey = config.reservationsFile ?? resolvedConfigPath;
-  return withStoreLock(lockKey, async () => {
+  const workload = input.workload ?? (input.isolation === 'worktree' ? 'build' : 'light');
+  const estimates = {
+    build: { ...DEFAULT_WORKLOAD_ESTIMATES.build, ...(config.workloadEstimates?.build ?? {}) },
+    light: { ...DEFAULT_WORKLOAD_ESTIMATES.light, ...(config.workloadEstimates?.light ?? {}) },
+  };
+
+  const evaluateAndMaybeReserve = async () => {
     const evalNow = Date.now();
     const activeThreadsByHost = new Map();
     for (const h of hosts) {
@@ -208,14 +310,10 @@ export async function choose(input, configPath) {
     const decision = choosePlacement(input, preferences, hosts, config.localEnvironmentId, evalNow, {
       pendingDemandByHost,
       scoringConfig: config.scoringConfig,
+      workloadEstimate: estimates[workload],
     });
 
-    if (decision.status === 'selected' && store) {
-      const workload = input.workload ?? (input.isolation === 'worktree' ? 'build' : 'light');
-      const estimates = {
-        build: { ...DEFAULT_WORKLOAD_ESTIMATES.build, ...(config.workloadEstimates?.build ?? {}) },
-        light: { ...DEFAULT_WORKLOAD_ESTIMATES.light, ...(config.workloadEstimates?.light ?? {}) },
-      };
+    if (decision.status === 'selected' && shouldReserve && store) {
       const reservation = await store.reserve({
         environmentId: decision.target.environmentId,
         workload,
@@ -236,21 +334,25 @@ export async function choose(input, configPath) {
     }
 
     return decision;
-  });
+  };
+
+  return store ? store.withLock(evaluateAndMaybeReserve) : evaluateAndMaybeReserve();
 }
 
 export async function confirmPlacement(input, configPath) {
   const resolvedConfigPath = resolveConfigPath(configPath);
   const parsed = confirmInputSchema.parse(input);
   const config = configSchema.parse(JSON.parse(await readFile(resolvedConfigPath, 'utf8')));
-  const lockKey = config.reservationsFile ?? resolvedConfigPath;
-  return withStoreLock(lockKey, () => getReservationStore(resolvedConfigPath, config.reservationsFile).confirm(parsed));
+  const store = getReservationStore(resolveReservationsFile(resolvedConfigPath, config));
+  if (!store) return { confirmed: false, reason: 'reservations are disabled in adapter configuration' };
+  return store.confirm(parsed);
 }
 
 export async function releasePlacement(input, configPath) {
   const resolvedConfigPath = resolveConfigPath(configPath);
   const parsed = releaseInputSchema.parse(input);
   const config = configSchema.parse(JSON.parse(await readFile(resolvedConfigPath, 'utf8')));
-  const lockKey = config.reservationsFile ?? resolvedConfigPath;
-  return withStoreLock(lockKey, () => getReservationStore(resolvedConfigPath, config.reservationsFile).release(parsed));
+  const store = getReservationStore(resolveReservationsFile(resolvedConfigPath, config));
+  if (!store) return { released: false, reservationId: parsed.reservationId, reason: 'reservations are disabled in adapter configuration' };
+  return store.release(parsed);
 }

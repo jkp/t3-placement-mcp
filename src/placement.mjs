@@ -1,4 +1,5 @@
 import { chooseLoadBalancedEnvironment } from '../vendor/load-balancing.ts';
+import { DEFAULT_WORKLOAD_ESTIMATES } from './reservations.mjs';
 
 export const DEFAULT_SCORING_CONFIG = {
   minFreeCpus: 0.5,
@@ -6,33 +7,93 @@ export const DEFAULT_SCORING_CONFIG = {
   maxQueueAgeS: 180,
   nicelyMaxAgeMs: 30_000,
   warnPressureFactor: 0.8,
+  cpuPsiWarnPct: 25,
+  cpuPsiCriticalPct: 50,
+  memPsiWarnPct: 5,
+  memPsiCriticalPct: 20,
+  t3FallbackPenalty: 0.5,
   retryAfterSeconds: 120,
 };
 
-export function evaluateNicelyCandidate(nicely, weight, pending, now, cfg = DEFAULT_SCORING_CONFIG) {
-  if (!nicely) return { eligible: false, score: 0, reason: 'nicely telemetry unavailable' };
-  const ts = nicely.receivedAt ?? nicely.ts_ms ?? 0;
-  if (now - ts > cfg.nicelyMaxAgeMs || ts > now + 5_000) {
-    return { eligible: false, score: 0, reason: 'nicely reading stale or clock-skewed' };
+export function parseMemPressure(raw, cfg = DEFAULT_SCORING_CONFIG) {
+  if (!raw || typeof raw !== 'string') return { level: 'ok', factor: 1.0, reason: null };
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === 'critical') {
+    return { level: 'critical', factor: 0, reason: 'host under critical memory pressure' };
+  }
+  if (trimmed === 'warn') {
+    return { level: 'warn', factor: cfg.warnPressureFactor, reason: null };
+  }
+  const psiMatch = /^psi\s+([\d.]+)%$/.exec(trimmed);
+  if (psiMatch) {
+    const pct = Number(psiMatch[1]);
+    if (Number.isFinite(pct)) {
+      if (pct >= cfg.memPsiCriticalPct) {
+        return { level: 'critical', factor: 0, reason: `host under critical Linux memory PSI (${pct}%)` };
+      }
+      if (pct >= cfg.memPsiWarnPct) {
+        return { level: 'warn', factor: cfg.warnPressureFactor, reason: null };
+      }
+    }
+  }
+  return { level: 'ok', factor: 1.0, reason: null };
+}
+
+export function evaluateNicelyCandidate(nicely, weight, pending, now, cfg = DEFAULT_SCORING_CONFIG, workloadEstimate = null) {
+  if (!nicely) return { eligible: false, score: 0, capacityBlocked: false, reason: 'nicely telemetry unavailable' };
+
+  const remoteTs = nicely.ts_ms;
+  if (typeof remoteTs !== 'number' || !Number.isFinite(remoteTs) || now - remoteTs > cfg.nicelyMaxAgeMs || remoteTs > now + 5_000) {
+    return { eligible: false, score: 0, capacityBlocked: false, reason: 'nicely reading stale or clock-skewed' };
+  }
+  if (typeof nicely.receivedAt === 'number' && now - nicely.receivedAt > cfg.nicelyMaxAgeMs) {
+    return { eligible: false, score: 0, capacityBlocked: false, reason: 'nicely reading stale or clock-skewed' };
   }
   if (nicely.mem_backstop) {
-    return { eligible: false, score: 0, reason: 'host in nicely memory backstop' };
+    return { eligible: false, score: 0, capacityBlocked: true, reason: 'host in nicely memory backstop' };
   }
-  if (nicely.mem_pressure === 'critical') {
-    return { eligible: false, score: 0, reason: 'host under critical memory pressure' };
+
+  const memPressure = parseMemPressure(nicely.mem_pressure, cfg);
+  if (memPressure.level === 'critical') {
+    return { eligible: false, score: 0, capacityBlocked: true, reason: memPressure.reason };
   }
+
+  let cpuPsiFactor = 1.0;
+  if (typeof nicely.psi_cpu_pct === 'number' && Number.isFinite(nicely.psi_cpu_pct)) {
+    if (nicely.psi_cpu_pct >= cfg.cpuPsiCriticalPct) {
+      return {
+        eligible: false,
+        score: 0,
+        capacityBlocked: true,
+        reason: `host under critical CPU PSI (${nicely.psi_cpu_pct}%)`,
+      };
+    }
+    if (nicely.psi_cpu_pct >= cfg.cpuPsiWarnPct) {
+      cpuPsiFactor = cfg.warnPressureFactor;
+    }
+  }
+
   if ((nicely.queue_oldest_age_s ?? 0) >= cfg.maxQueueAgeS) {
-    return { eligible: false, score: 0, reason: `host nicely queue wait >= ${cfg.maxQueueAgeS}s` };
+    return { eligible: false, score: 0, capacityBlocked: true, reason: `host nicely queue wait >= ${cfg.maxQueueAgeS}s` };
   }
   if (nicely.cpus_pool <= 0 || nicely.mem_budget_mb <= 0) {
-    return { eligible: false, score: 0, reason: 'host nicely CPU or memory budget exhausted' };
+    return { eligible: false, score: 0, capacityBlocked: true, reason: 'host nicely CPU or memory budget exhausted' };
   }
 
   const pendingCpus = pending?.cpus ?? 0;
   const pendingMemMb = pending?.memMb ?? 0;
-  const projectedFreeCpus = Math.max(0, nicely.cpus_pool - nicely.cpus_used - pendingCpus);
+  const governedFreeCpus = Math.max(0, nicely.cpus_pool - nicely.cpus_used);
+  const hostFreeCpus = typeof nicely.cores_busy === 'number' && Number.isFinite(nicely.cores_busy)
+    ? Math.max(0, nicely.cpus_nominal - nicely.cores_busy)
+    : governedFreeCpus;
+  const rawFreeCpus = Math.min(governedFreeCpus, hostFreeCpus);
+  const projectedFreeCpus = Math.max(0, rawFreeCpus - pendingCpus);
+
   const budgetHeadroomMb = Math.max(0, nicely.mem_budget_mb - nicely.mem_reserved_mb);
   const projectedFreeMemMb = Math.max(0, Math.min(nicely.mem_avail_mb, budgetHeadroomMb) - pendingMemMb);
+
+  const requiredCpus = Math.max(cfg.minFreeCpus, workloadEstimate?.cpus ?? 0);
+  const requiredMemMb = Math.max(cfg.minFreeMemMb, workloadEstimate?.memMb ?? 0);
 
   const metrics = {
     projectedFreeCpus: Number(projectedFreeCpus.toFixed(2)),
@@ -42,22 +103,25 @@ export function evaluateNicelyCandidate(nicely, weight, pending, now, cfg = DEFA
     pendingCount: pending?.count ?? 0,
   };
 
-  if (projectedFreeCpus < cfg.minFreeCpus || projectedFreeMemMb < cfg.minFreeMemMb) {
+  if (projectedFreeCpus < requiredCpus || projectedFreeMemMb < requiredMemMb) {
     return {
       eligible: false,
       score: 0,
+      capacityBlocked: true,
       ...metrics,
-      reason: 'projected free CPU or memory below minimum headroom after active load and pending reservations',
+      reason: 'projected free CPU or memory below required headroom for workload after active load and pending reservations',
     };
   }
 
   const memShare = Math.min(1, projectedFreeMemMb / nicely.mem_budget_mb);
   const queueFactor = 1 / (1 + 0.5 * (nicely.queued ?? 0) + (nicely.queue_oldest_age_s ?? 0) / 60);
-  const pressureFactor = nicely.mem_pressure === 'warn' ? cfg.warnPressureFactor : 1.0;
+  const pressureFactor = Math.min(memPressure.factor, cpuPsiFactor);
   const score = Number((weight * projectedFreeCpus * memShare * queueFactor * pressureFactor).toFixed(3));
   return {
     eligible: score > 0,
     score,
+    capacityBlocked: false,
+    degraded: false,
     ...metrics,
     memShare: Number(memShare.toFixed(3)),
     queueFactor: Number(queueFactor.toFixed(3)),
@@ -66,17 +130,25 @@ export function evaluateNicelyCandidate(nicely, weight, pending, now, cfg = DEFA
   };
 }
 
-function evaluateT3FallbackCandidate(host, weight, pending, now, cfg = DEFAULT_SCORING_CONFIG) {
-  if (chooseLoadBalancedEnvironment([{ ...host, weight }], now) === null) {
-    return { eligible: false, score: 0, reason: 'resource reading stale, unavailable, or over T3 CPU/memory thresholds' };
-  }
+function evaluateT3FallbackCandidate(host, weight, pending, now, cfg = DEFAULT_SCORING_CONFIG, workloadEstimate = null) {
   const r = host.resources;
+  const sampleTs = host.receivedAt ?? r?.sampledAt ?? 0;
+  if (!r || r.cpuUtilization === null || now - sampleTs > 15_000) {
+    return { eligible: false, score: 0, capacityBlocked: false, degraded: true, reason: 'T3 resource reading stale or unavailable' };
+  }
+  if (chooseLoadBalancedEnvironment([{ ...host, weight }], now) === null) {
+    return { eligible: false, score: 0, capacityBlocked: true, degraded: true, reason: 'over T3 CPU or memory thresholds' };
+  }
   const pendingCpus = pending?.cpus ?? 0;
   const pendingMemMb = pending?.memMb ?? 0;
   const totalMemMb = r.totalMemoryBytes / 1048576;
   const availMemMb = r.availableMemoryBytes / 1048576;
   const projectedFreeCpus = Math.max(0, r.cpuCount * (1 - r.cpuUtilization) - pendingCpus);
   const projectedFreeMemMb = Math.max(0, availMemMb - pendingMemMb);
+
+  const requiredCpus = Math.max(cfg.minFreeCpus, workloadEstimate?.cpus ?? 0);
+  const requiredMemMb = Math.max(cfg.minFreeMemMb, workloadEstimate?.memMb ?? 0);
+
   const metrics = {
     projectedFreeCpus: Number(projectedFreeCpus.toFixed(2)),
     projectedFreeMemMb: Math.round(projectedFreeMemMb),
@@ -84,17 +156,19 @@ function evaluateT3FallbackCandidate(host, weight, pending, now, cfg = DEFAULT_S
     pendingMemMb: Math.round(pendingMemMb),
     pendingCount: pending?.count ?? 0,
   };
-  if (projectedFreeCpus < cfg.minFreeCpus || projectedFreeMemMb < cfg.minFreeMemMb) {
+  if (projectedFreeCpus < requiredCpus || projectedFreeMemMb < requiredMemMb) {
     return {
       eligible: false,
       score: 0,
+      capacityBlocked: true,
+      degraded: true,
       ...metrics,
-      reason: 'projected free CPU or memory below minimum headroom after active load and pending reservations',
+      reason: 'projected free CPU or memory below required headroom for workload after active load and pending reservations',
     };
   }
   const memShare = Math.min(1, projectedFreeMemMb / Math.max(1, totalMemMb));
-  const score = Number((weight * projectedFreeCpus * memShare).toFixed(3));
-  return { eligible: score > 0, score, ...metrics, memShare: Number(memShare.toFixed(3)), reason: null };
+  const score = Number((weight * projectedFreeCpus * memShare * cfg.t3FallbackPenalty).toFixed(3));
+  return { eligible: score > 0, score, capacityBlocked: false, degraded: true, ...metrics, memShare: Number(memShare.toFixed(3)), reason: null };
 }
 
 export function choosePlacement(input, preferences, hosts, localId, now = Date.now(), options = {}) {
@@ -103,10 +177,17 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
   }
   const cfg = { ...DEFAULT_SCORING_CONFIG, ...(options.scoringConfig ?? {}) };
   const pendingMap = options.pendingDemandByHost instanceof Map ? options.pendingDemandByHost : new Map();
+  const senderId = input.senderEnvironmentId ?? localId;
   const dispatchMode = input.dispatchMode ?? 'delegate_task';
   const hostAffinity = input.hostAffinity ?? 'any';
-  const remoteWorktreesSupported = hosts.some(host => host.environmentId === localId && !host.error && host.remoteDelegatedWorktrees === true);
-  const useProjectedScorer = hosts.some(host => host.nicely != null) || pendingMap.size > 0;
+  const workload = input.workload ?? (input.isolation === 'worktree' ? 'build' : 'light');
+  const workloadEstimate = options.workloadEstimate
+    ?? options.workloadEstimates?.[workload]
+    ?? DEFAULT_WORKLOAD_ESTIMATES[workload]
+    ?? DEFAULT_WORKLOAD_ESTIMATES.build;
+
+  const remoteWorktreesSupported = hosts.some(host => host.environmentId === senderId && !host.error && host.remoteDelegatedWorktrees === true);
+  const useProjectedScorer = hosts.some(host => host.nicely != null || host.nicelyConfigured === true);
 
   const candidates = hosts.map(host => {
     const weight = preferences.loadBalancingWeights[host.environmentId] ?? 50;
@@ -117,20 +198,20 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     const pending = pendingMap.get(host.environmentId) ?? { cpus: 0, memMb: 0, count: 0 };
 
     let reason = host.error;
-    if (!reason && hostAffinity === 'local' && host.environmentId !== localId) reason = 'host affinity restricted to local host';
+    if (!reason && hostAffinity === 'local' && host.environmentId !== senderId) reason = 'host affinity restricted to local host';
     if (!reason && weight === 0) reason = 'manual-only weight';
     if (!reason && !project) reason = projects.length > 1 ? 'ambiguous project matches' : 'repository not registered';
     if (!reason && (!provider || !enabled || !provider.installed || provider.status === 'error' || provider.auth === 'unauthenticated' || provider.availability === 'unavailable')) {
       reason = 'provider not eligible';
     }
     if (!reason && !provider.models.includes(input.model)) reason = 'requested model not advertised';
-    if (!reason && input.isolation === 'worktree' && host.environmentId !== localId && dispatchMode !== 'sub_coordinator' && !remoteWorktreesSupported) {
+    if (!reason && input.isolation === 'worktree' && host.environmentId !== senderId && dispatchMode !== 'sub_coordinator' && !remoteWorktreesSupported) {
       reason = 'sending T3 server does not advertise remote worktree delegation';
     }
 
     if (reason) {
       return {
-        ...host, project, weight, eligible: false, reason,
+        ...host, project, weight, eligible: false, capacityBlocked: false, degraded: false, reason,
         loadSource: host.nicely ? 'nicely' : 't3',
         score: null, headroom: null, pending,
       };
@@ -139,11 +220,13 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     if (useProjectedScorer) {
       const loadSource = host.nicely ? 'nicely' : 't3_fallback';
       const evalResult = host.nicely
-        ? evaluateNicelyCandidate(host.nicely, weight, pending, now, cfg)
-        : evaluateT3FallbackCandidate(host, weight, pending, now, cfg);
+        ? evaluateNicelyCandidate(host.nicely, weight, pending, now, cfg, workloadEstimate)
+        : evaluateT3FallbackCandidate(host, weight, pending, now, cfg, workloadEstimate);
       return {
         ...host, project, weight,
         eligible: evalResult.eligible,
+        capacityBlocked: evalResult.capacityBlocked === true,
+        degraded: evalResult.degraded === true,
         reason: evalResult.reason,
         loadSource,
         score: evalResult.score,
@@ -152,10 +235,19 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
       };
     }
 
-    const eligible = chooseLoadBalancedEnvironment([{ ...host, weight }], now) !== null;
+    const r = host.resources;
+    const sampleTs = host.receivedAt ?? r?.sampledAt ?? 0;
+    const staleOrMissing = !r || r.cpuUtilization === null || now - sampleTs > 15_000;
+    const eligible = !staleOrMissing && chooseLoadBalancedEnvironment([{ ...host, weight }], now) !== null;
     return {
       ...host, project, weight, eligible,
-      reason: eligible ? null : 'resource reading stale, unavailable, or over T3 CPU/memory thresholds',
+      capacityBlocked: !staleOrMissing && !eligible,
+      degraded: false,
+      reason: eligible
+        ? null
+        : staleOrMissing
+          ? 'T3 resource reading stale or unavailable'
+          : 'over T3 CPU or memory thresholds',
       loadSource: 't3',
       score: null, headroom: null, pending: { cpus: 0, memMb: 0, count: 0 },
     };
@@ -163,9 +255,12 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
 
   let selectedId = null;
   if (useProjectedScorer) {
+    // Prefer healthy nicely-backed hosts over degraded t3_fallback hosts whenever any nicely host is eligible.
+    const eligibleHealthy = candidates.filter(c => c.eligible && !c.degraded);
+    const pool = eligibleHealthy.length > 0 ? eligibleHealthy : candidates.filter(c => c.eligible);
     let bestScore = 0;
-    for (const c of candidates) {
-      if (c.eligible && c.score > bestScore) {
+    for (const c of pool) {
+      if (c.score > bestScore) {
         bestScore = c.score;
         selectedId = c.environmentId;
       }
@@ -182,6 +277,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     eligible: c.eligible,
     reason: c.reason,
     loadSource: c.loadSource,
+    ...(c.nicelyError ? { nicelyError: c.nicelyError } : {}),
     ...(c.score !== null ? { score: c.score } : {}),
     ...(c.headroom ? {
       projectedFreeCpus: c.headroom.projectedFreeCpus ?? null,
@@ -195,9 +291,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
   }));
 
   if (!selected) {
-    const capacityBlocked = candidates.some(c =>
-      c.reason && /backstop|pressure|queue wait|budget exhausted|minimum headroom|over T3 CPU/.test(c.reason)
-    );
+    const capacityBlocked = candidates.some(c => c.capacityBlocked === true);
     return {
       status: 'unavailable',
       reason: 'No eligible host. Defer the launch; do not silently fall back locally.',
@@ -206,7 +300,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     };
   }
 
-  const dispatchVia = (input.isolation === 'worktree' && selectedId !== localId && dispatchMode === 'sub_coordinator')
+  const dispatchVia = (input.isolation === 'worktree' && selectedId !== senderId && dispatchMode === 'sub_coordinator')
     ? 'sub_coordinator'
     : 'delegate_task';
 

@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { ReservationStore, effectiveReservationFactor } from '../src/reservations.mjs';
 
 test('unit: reservation holds full weight for first half of TTL then decays linearly to zero', () => {
@@ -48,4 +50,44 @@ test('integration: reservation store persists with 0600 permissions, confirms, a
   assert.equal(released.released, true);
   pending = await store.pendingDemandByHost({ now: 14_000 });
   assert.equal(pending.size, 0);
+});
+
+test('integration: corrupt JSON in reservations file throws instead of silently wiping state', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-res-corrupt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'reservations.json');
+  await writeFile(file, '{not valid json', { mode: 0o600 });
+  const store = new ReservationStore(file);
+  await assert.rejects(() => store.pendingDemandByHost(), /corrupt JSON/i);
+  assert.equal(await readFile(file, 'utf8'), '{not valid json');
+});
+
+test('integration: two separate child processes reserving concurrently preserve all 20 entries', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-res-mp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'reservations.json');
+  const modUrl = pathToFileURL(new URL('../src/reservations.mjs', import.meta.url).pathname).href;
+
+  const workerScript = `
+    import { ReservationStore } from ${JSON.stringify(modUrl)};
+    const store = new ReservationStore(${JSON.stringify(file)});
+    const workerId = process.argv[1];
+    await Promise.all(Array.from({ length: 10 }, (_, i) =>
+      store.reserve({ environmentId: 'orchestra', workload: 'build', repository: workerId + ':' + i })
+    ));
+  `;
+
+  const runWorker = id => new Promise((resolve, reject) => {
+    execFile(process.execPath, ['--input-type=module', '-e', workerScript, id], (error, stdout, stderr) => {
+      if (error) reject(new Error(`worker ${id} failed: ${stderr || error.message}`));
+      else resolve(stdout);
+    });
+  });
+
+  await Promise.all([runWorker('p1'), runWorker('p2')]);
+
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(saved.length, 20);
+  const repos = new Set(saved.map(e => e.repository));
+  assert.equal(repos.size, 20);
 });

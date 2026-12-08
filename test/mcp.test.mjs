@@ -47,20 +47,21 @@ test('end-to-end: remote builders become eligible only when the sender advertise
   assert.equal(result.isolation, 'worktree');
 });
 
-test('end-to-end: nicely-backed MCP splits 10 parallel burst calls across hosts and auto-releases confirmed reservations', async t => {
+test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:false reads, auto-releases active_threads, and handles nicely fallback', async t => {
   const orchestra = await fixture(t, { environmentId: 'orchestra' });
   const tkol = await fixture(t, { environmentId: 'tkol' });
 
+  let orchestraNicelyDown = false;
   const orchState = {
     schema_version: 1, host: 'orchestra', ts_ms: Date.now(),
-    cpus_nominal: 24, cpus_pool: 21, cpus_used: 0,
+    cpus_nominal: 24, cpus_pool: 21, cpus_used: 0, cores_busy: 1.5,
     mem_budget_mb: 23873, mem_reserved_mb: 0, mem_avail_mb: 20500,
     mem_pressure: 'psi 0.01%', mem_backstop: false,
     running: 0, queued: 0, queue_oldest_age_s: 0, active_threads: [],
   };
   const tkolState = {
     schema_version: 1, host: 'tkol', ts_ms: Date.now(),
-    cpus_nominal: 14, cpus_pool: 10, cpus_used: 0,
+    cpus_nominal: 14, cpus_pool: 10, cpus_used: 0, cores_busy: 2,
     mem_budget_mb: 27648, mem_reserved_mb: 0, mem_avail_mb: 9675,
     mem_pressure: 'normal', mem_backstop: false,
     running: 0, queued: 0, queue_oldest_age_s: 0, active_threads: [],
@@ -68,9 +69,19 @@ test('end-to-end: nicely-backed MCP splits 10 parallel burst calls across hosts 
 
   const nicelyServer = createServer((req, res) => {
     res.setHeader('content-type', 'application/json');
-    if (req.url === '/orchestra/v1/status') res.end(JSON.stringify({ ...orchState, ts_ms: Date.now() }));
-    else if (req.url === '/tkol/v1/status') res.end(JSON.stringify({ ...tkolState, ts_ms: Date.now() }));
-    else { res.writeHead(404); res.end('{}'); }
+    if (req.url === '/orchestra/v1/status') {
+      if (orchestraNicelyDown) {
+        res.writeHead(503);
+        res.end('{"error":"down"}');
+      } else {
+        res.end(JSON.stringify({ ...orchState, ts_ms: Date.now() }));
+      }
+    } else if (req.url === '/tkol/v1/status') {
+      res.end(JSON.stringify({ ...tkolState, ts_ms: Date.now() }));
+    } else {
+      res.writeHead(404);
+      res.end('{}');
+    }
   });
   await new Promise(resolve => nicelyServer.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => nicelyServer.close(resolve)));
@@ -100,32 +111,80 @@ test('end-to-end: nicely-backed MCP splits 10 parallel burst calls across hosts 
   await client.connect(transport);
 
   const reqArgs = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'worktree', dispatchMode: 'sub_coordinator' };
-  // Fire all 10 placements concurrently (simulating a parallel Wave 1 coordinator turn).
-  const results = await Promise.all(Array.from({ length: 10 }, () => client.callTool({ name: 'choose_delegate_environment', arguments: reqArgs })));
+  // Fire 12 placements concurrently so both hosts fill up and overflow defers.
+  const results = await Promise.all(Array.from({ length: 12 }, () => client.callTool({ name: 'choose_delegate_environment', arguments: reqArgs })));
   const structured = results.map(r => r.structuredContent);
-  assert.ok(structured.every(r => r.status === 'selected' && r.reservation?.reservationId));
-  assert.equal(structured.filter(r => r.target.environmentId === 'orchestra').length, 7);
-  assert.equal(structured.filter(r => r.target.environmentId === 'tkol').length, 3);
-  assert.ok(structured.filter(r => r.target.environmentId === 'tkol').every(r => r.dispatchVia === 'sub_coordinator'));
+  const selected = structured.filter(r => r.status === 'selected');
+  const deferred = structured.filter(r => r.status === 'unavailable');
 
-  // Confirm one orchestra reservation with threadId, then mark it active in nicely -> auto-releases!
-  const firstOrch = structured.find(r => r.target.environmentId === 'orchestra');
+  assert.ok(selected.some(r => r.target.environmentId === 'orchestra'));
+  assert.ok(selected.some(r => r.target.environmentId === 'tkol'));
+  assert.ok(selected.filter(r => r.target.environmentId === 'tkol').every(r => r.dispatchVia === 'sub_coordinator'));
+  assert.ok(deferred.length >= 1, 'overflow calls must defer once projected headroom is full');
+  assert.ok(deferred.every(r => r.retryAfterSeconds > 0));
+
+  // Probe with reserve:false MUST still observe existing pending reservations (stays unavailable when full).
+  const probeFull = (await client.callTool({ name: 'choose_delegate_environment', arguments: { ...reqArgs, reserve: false } })).structuredContent;
+  assert.equal(probeFull.status, 'unavailable');
+  assert.ok(probeFull.candidates.every(c => c.pendingCount > 0));
+
+  // Confirm one orchestra reservation with threadId, then mark it active in nicely WITHOUT releasing tkol first.
+  const firstOrch = selected.find(r => r.target.environmentId === 'orchestra');
+  const orchSelectedCount = selected.filter(r => r.target.environmentId === 'orchestra').length;
   const confirmed = (await client.callTool({
     name: 'confirm_delegate_placement',
     arguments: { reservationId: firstOrch.reservation.reservationId, threadId: 'thread:wave1-b2' },
   })).structuredContent;
   assert.equal(confirmed.confirmed, true);
 
-  // Release one tkol reservation explicitly -> opens headroom back up cleanly.
-  const firstTkol = structured.find(r => r.target.environmentId === 'tkol');
+  orchState.active_threads = ['thread:wave1-b2'];
+  // Probe with reserve:false so we prove auto-release reduced orchestra's pendingCount by 1 and removed it from disk!
+  const probeAfterAutoRelease = (await client.callTool({ name: 'choose_delegate_environment', arguments: { ...reqArgs, reserve: false } })).structuredContent;
+  assert.equal(probeAfterAutoRelease.status, 'selected');
+  assert.equal(probeAfterAutoRelease.target.environmentId, 'orchestra');
+  assert.equal(probeAfterAutoRelease.reservation, undefined);
+  const orchDiag = probeAfterAutoRelease.candidates.find(c => c.environmentId === 'orchestra');
+  assert.equal(orchDiag.pendingCount, orchSelectedCount - 1);
+  const persistedAfterAuto = JSON.parse(await readFile(reservationsFile, 'utf8'));
+  assert.equal(persistedAfterAuto.some(r => r.id === firstOrch.reservation.reservationId), false);
+
+  // Release one tkol reservation explicitly and test nicely-down fallback on orchestra.
+  const firstTkol = selected.find(r => r.target.environmentId === 'tkol');
   const released = (await client.callTool({
     name: 'release_delegate_placement',
     arguments: { reservationId: firstTkol.reservation.reservationId },
   })).structuredContent;
   assert.equal(released.released, true);
 
-  // With wave1-b2 now visible in orchestra active_threads, another build fits on orchestra again.
-  orchState.active_threads = ['thread:wave1-b2'];
-  const afterRelease = (await client.callTool({ name: 'choose_delegate_environment', arguments: reqArgs })).structuredContent;
-  assert.equal(afterRelease.status, 'selected');
+  orchestraNicelyDown = true;
+  const fallbackRes = (await client.callTool({ name: 'choose_delegate_environment', arguments: { ...reqArgs, reserve: false } })).structuredContent;
+  assert.equal(fallbackRes.status, 'selected');
+  assert.equal(fallbackRes.target.environmentId, 'tkol', 'healthy nicely host must beat degraded t3_fallback host');
+  const fallbackOrch = fallbackRes.candidates.find(c => c.environmentId === 'orchestra');
+  assert.equal(fallbackOrch.loadSource, 't3_fallback');
+  assert.match(fallbackOrch.nicelyError ?? '', /503/);
+});
+
+test('end-to-end: host without nicelyStatusUrl never uses stale cached T3 resources even if eligibilityCacheTtlMs is high', async t => {
+  const f = await fixture(t, { environmentId: 'local' });
+  const config = JSON.parse(await readFile(f.configPath, 'utf8'));
+  config.eligibilityCacheTtlMs = 60_000;
+  await writeFile(f.configPath, JSON.stringify(config));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('../src/server.mjs', import.meta.url))],
+    env: { ...process.env, T3_PLACEMENT_CONFIG: f.configPath },
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'fresh-t3-test', version: '1' });
+  t.after(() => client.close());
+  await client.connect(transport);
+
+  const args = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
+  const first = (await client.callTool({ name: 'choose_delegate_environment', arguments: args })).structuredContent;
+  assert.equal(first.status, 'selected');
+  const second = (await client.callTool({ name: 'choose_delegate_environment', arguments: args })).structuredContent;
+  assert.equal(second.status, 'selected');
+  assert.ok(second.candidates[0].resources.sampledAt >= first.candidates[0].resources.sampledAt);
 });

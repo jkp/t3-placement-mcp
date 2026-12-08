@@ -1,0 +1,129 @@
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { Client } from '@modelcontextprotocol/client';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { startHttpServer } from '../src/http-server.mjs';
+import { clearCaches } from '../src/service.mjs';
+import { fixture } from './fixture.mjs';
+
+test('http-server refuses non-loopback bind addresses', async () => {
+  await assert.rejects(
+    () => startHttpServer({ host: '0.0.0.0', port: 0 }),
+    /loopback/i,
+  );
+});
+
+test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, and handles cross-host senderEnvironmentId calls', async t => {
+  clearCaches();
+  const tkol = await fixture(t, { environmentId: 'tkol' });
+  const orchestra = await fixture(t, { environmentId: 'orchestra' });
+
+  const nicelyServer = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/tkol/v1/status') {
+      res.end(JSON.stringify({
+        schema_version: 1, host: 'tkol', ts_ms: Date.now(),
+        cpus_nominal: 14, cpus_pool: 10, cpus_used: 0, cores_busy: 1.5,
+        mem_budget_mb: 27648, mem_reserved_mb: 0, mem_avail_mb: 12000,
+        mem_pressure: 'normal', mem_backstop: false,
+        running: 0, queued: 0, queue_oldest_age_s: 0, active_threads: [],
+      }));
+    } else if (req.url === '/orchestra/v1/status') {
+      res.end(JSON.stringify({
+        schema_version: 1, host: 'orchestra', ts_ms: Date.now(),
+        cpus_nominal: 24, cpus_pool: 21, cpus_used: 0, cores_busy: 1,
+        mem_budget_mb: 23873, mem_reserved_mb: 0, mem_avail_mb: 20000,
+        mem_pressure: 'psi 0.01%', mem_backstop: false,
+        running: 0, queued: 0, queue_oldest_age_s: 0, active_threads: [],
+      }));
+    } else {
+      res.writeHead(404);
+      res.end('{}');
+    }
+  });
+  await new Promise(resolve => nicelyServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => nicelyServer.close(resolve)));
+  const nicelyOrigin = `http://127.0.0.1:${nicelyServer.address().port}`;
+
+  const configPath = join(tkol.root, 'http-config.json');
+  const reservationsFile = join(tkol.root, 'reservations.json');
+  await writeFile(tkol.prefsPath, JSON.stringify({ loadBalancingEnabled: true, loadBalancingWeights: { tkol: 50, orchestra: 50 } }));
+  await writeFile(configPath, JSON.stringify({
+    preferencesFile: tkol.prefsPath,
+    localEnvironmentId: 'tkol',
+    reservationsFile,
+    hosts: [
+      { environmentId: 'tkol', label: 'tkol', t3Origin: tkol.origin, sessionFile: tkol.sessionFile, nicelyStatusUrl: `${nicelyOrigin}/tkol/v1/status` },
+      { environmentId: 'orchestra', label: 'orchestra', t3Origin: orchestra.origin, sessionFile: orchestra.sessionFile, nicelyStatusUrl: `${nicelyOrigin}/orchestra/v1/status` },
+    ],
+  }));
+
+  const httpServer = await startHttpServer({
+    host: '127.0.0.1',
+    port: 0,
+    configPath,
+    allowedHosts: ['desktop.example.ts.net'],
+  });
+  t.after(() => httpServer.close());
+
+  // /healthz check
+  const health = await fetch(httpServer.healthUrl);
+  assert.equal(health.status, 200);
+  const healthJson = await health.json();
+  assert.equal(healthJson.ok, true);
+  assert.equal(healthJson.service, 't3-placement');
+
+  // Cross-origin browser request must be rejected (403).
+  const badOrigin = await fetch(httpServer.url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+    body: '{}',
+  });
+  assert.equal(badOrigin.status, 403);
+
+  // Real MCP client over StreamableHTTPClientTransport.
+  const client = new Client({ name: 'http-placement-test', version: '1' });
+  const transport = new StreamableHTTPClientTransport(new URL(httpServer.url));
+  t.after(() => client.close());
+  await client.connect(transport);
+
+  const tools = (await client.listTools()).tools.map(tool => tool.name);
+  assert.deepEqual(tools, [
+    'choose_delegate_environment',
+    'confirm_delegate_placement',
+    'release_delegate_placement',
+  ]);
+
+  // Coordinator running on orchestra calls the shared server on tkol -> selects orchestra with dispatchVia='delegate_task'.
+  const fromOrch = (await client.callTool({
+    name: 'choose_delegate_environment',
+    arguments: {
+      repository: 'github.com/example/app',
+      providerInstanceId: 'claudeAgent',
+      model: 'opus',
+      isolation: 'worktree',
+      dispatchMode: 'sub_coordinator',
+      senderEnvironmentId: 'orchestra',
+    },
+  })).structuredContent;
+  assert.equal(fromOrch.status, 'selected');
+  assert.equal(fromOrch.target.environmentId, 'orchestra');
+  assert.equal(fromOrch.dispatchVia, 'delegate_task');
+  assert.ok(fromOrch.reservation?.reservationId);
+
+  // Confirm & release round-trip over HTTP.
+  const conf = (await client.callTool({
+    name: 'confirm_delegate_placement',
+    arguments: { reservationId: fromOrch.reservation.reservationId, threadId: 'thread:http-1' },
+  })).structuredContent;
+  assert.equal(conf.confirmed, true);
+
+  const rel = (await client.callTool({
+    name: 'release_delegate_placement',
+    arguments: { reservationId: fromOrch.reservation.reservationId },
+  })).structuredContent;
+  assert.equal(rel.released, true);
+});

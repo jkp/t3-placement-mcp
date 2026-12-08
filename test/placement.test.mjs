@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { choosePlacement } from '../src/placement.mjs';
+import { choosePlacement, evaluateNicelyCandidate } from '../src/placement.mjs';
 
 const input = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
 const prefs = { loadBalancingEnabled: true, loadBalancingWeights: { local: 50, remote: 100 } };
@@ -35,7 +35,12 @@ test('missing project, model, disabled project provider, stale readings and erro
     { providers: [{ instanceId: 'claudeAgent', enabled: true, installed: true, status: 'ready', models: ['other'] }] },
     { projectOverrides: { 'remote-project': { providerInstances: { claudeAgent: { enabled: false } } } } },
     { receivedAt: -20000 }, { error: 'host unreachable' },
-  ]) assert.equal(choosePlacement(input, prefs, [host('remote', 0, extra)], 'local', 1000).status, 'unavailable', JSON.stringify(extra));
+  ]) {
+    const res = choosePlacement(input, prefs, [host('remote', 0, extra)], 'local', 1000);
+    assert.equal(res.status, 'unavailable', JSON.stringify(extra));
+    // Non-capacity exclusions (including stale readings) must not claim capacity-based retryAfterSeconds.
+    assert.equal(res.retryAfterSeconds, undefined, JSON.stringify(extra));
+  }
 });
 
 test('remote worktree isolation is refused on this T3 build rather than silently sharing', () => {
@@ -47,7 +52,7 @@ test('rejects ambiguous duplicate project matches', () => {
   assert.equal(choosePlacement(input, prefs, [h], 'local', 1000).status, 'unavailable');
 });
 
- test('remote worktrees require the sending server capability, not the destination capability', () => {
+test('remote worktrees require the sending server capability, not the destination capability', () => {
   const worktree = { ...input, isolation: 'worktree' };
   const remote = host('remote', 0, { remoteDelegatedWorktrees: true });
   assert.equal(choosePlacement(worktree, prefs, [host('local', .99), remote], 'local', 1000).status, 'unavailable');
@@ -62,6 +67,7 @@ const nicely = (overrides = {}) => ({
   cpus_nominal: 24,
   cpus_pool: 21,
   cpus_used: 0,
+  cores_busy: 1.5,
   mem_budget_mb: 23873,
   mem_reserved_mb: 0,
   mem_avail_mb: 20500,
@@ -70,83 +76,158 @@ const nicely = (overrides = {}) => ({
   running: 0,
   queued: 0,
   queue_oldest_age_s: 0,
+  psi_cpu_pct: 0.5,
   active_threads: [],
   ...overrides,
 });
 
-test('nicely hard gates exclude mem_backstop, critical pressure, and long queue waits, flipping to healthy peer', () => {
+test('nicely hard gates exclude mem_backstop, critical pressure (macOS and Linux PSI), CPU PSI, ungoverned CPU pegging, and long queue waits', () => {
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { orchestra: 50, tkol: 50 } };
-  const tkol = host('tkol', 0.2, { nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, mem_budget_mb: 27648, mem_avail_mb: 7900, mem_pressure: 'warn' }) });
+  const tkol = host('tkol', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 2, mem_budget_mb: 27648, mem_avail_mb: 7900, mem_pressure: 'warn' }) });
 
   for (const bad of [
     { mem_backstop: true },
     { mem_pressure: 'critical' },
+    { mem_pressure: 'psi 35%' }, // Linux critical memory PSI
+    { psi_cpu_pct: 60 }, // Critical CPU PSI
+    { cpus_nominal: 24, cpus_pool: 12, cpus_used: 0, cores_busy: 23.8 }, // Pegged by ungoverned outside processes
     { queue_oldest_age_s: 200 },
   ]) {
-    const orchestra = host('orchestra', 0.5, { nicely: nicely(bad) });
+    const orchestra = host('orchestra', 0.5, { nicelyConfigured: true, nicely: nicely(bad) });
     const res = choosePlacement(input, eqPrefs, [orchestra, tkol], 'orchestra', 1000);
-    assert.equal(res.status, 'selected');
-    assert.equal(res.target.environmentId, 'tkol');
+    assert.equal(res.status, 'selected', JSON.stringify(bad));
+    assert.equal(res.target.environmentId, 'tkol', JSON.stringify(bad));
     assert.equal(res.loadSource, 'nicely');
   }
 });
 
-test('hostAffinity local restricts placement to local host; sub_coordinator dispatchMode enables remote worktrees', () => {
+test('Linux warn memory PSI penalizes host score compared to healthy peer', () => {
+  const healthy = evaluateNicelyCandidate(nicely({ mem_pressure: 'psi 0.5%' }), 50, null, 1000);
+  const warned = evaluateNicelyCandidate(nicely({ mem_pressure: 'psi 10%' }), 50, null, 1000);
+  assert.equal(healthy.eligible, true);
+  assert.equal(warned.eligible, true);
+  assert.ok(warned.score < healthy.score);
+});
+
+test('future clock-skewed remote ts_ms is rejected even when receivedAt is current', () => {
+  const skewed = evaluateNicelyCandidate(nicely({ ts_ms: 20_000, receivedAt: 1000 }), 50, null, 1000);
+  assert.equal(skewed.eligible, false);
+  assert.equal(skewed.capacityBlocked, false);
+});
+
+test('minimum headroom gate enforces requested workload size (1.5 GB free rejects build but accepts light)', () => {
+  const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { tkol: 50 } };
+  const tightHost = host('tkol', 0.2, {
+    nicelyConfigured: true,
+    nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 2, mem_budget_mb: 27648, mem_avail_mb: 1536, mem_pressure: 'normal' }),
+  });
+
+  const buildRes = choosePlacement({ ...input, isolation: 'worktree', workload: 'build' }, eqPrefs, [tightHost], 'tkol', 1000);
+  assert.equal(buildRes.status, 'unavailable');
+  assert.ok(buildRes.retryAfterSeconds > 0);
+
+  const lightRes = choosePlacement({ ...input, isolation: 'shared', workload: 'light' }, eqPrefs, [tightHost], 'tkol', 1000);
+  assert.equal(lightRes.status, 'selected');
+  assert.equal(lightRes.target.environmentId, 'tkol');
+});
+
+test('t3_fallback surfaces nicelyError and never outscores an eligible healthy nicely peer', () => {
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { orchestra: 50, tkol: 50 } };
-  const orchestra = host('orchestra', 0.5, { nicely: nicely({ mem_backstop: true }) });
-  const tkol = host('tkol', 0.2, { nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, mem_budget_mb: 27648, mem_avail_mb: 9600, mem_pressure: 'normal' }) });
+  const orchestraFallback = host('orchestra', 0.05, {
+    nicelyConfigured: true,
+    nicely: null,
+    nicelyError: 'Nicely status failed: HTTP 503',
+    resources: { sampledAt: 1000, cpuUtilization: 0.05, cpuCount: 24, availableMemoryBytes: 24e9, totalMemoryBytes: 32e9 },
+  });
+  const tkolHealthy = host('tkol', 0.3, {
+    nicelyConfigured: true,
+    nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 3, mem_budget_mb: 27648, mem_avail_mb: 8000, mem_pressure: 'normal' }),
+  });
 
-  // Local affinity prevents spilling to tkol even when orchestra is in backstop.
-  const localOnly = choosePlacement({ ...input, hostAffinity: 'local' }, eqPrefs, [orchestra, tkol], 'orchestra', 1000);
+  const res = choosePlacement({ ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' }, eqPrefs, [orchestraFallback, tkolHealthy], 'orchestra', 1000);
+  assert.equal(res.status, 'selected');
+  assert.equal(res.target.environmentId, 'tkol');
+  const orchDiag = res.candidates.find(c => c.environmentId === 'orchestra');
+  assert.equal(orchDiag.nicelyError, 'Nicely status failed: HTTP 503');
+  assert.equal(orchDiag.loadSource, 't3_fallback');
+});
+
+test('hostAffinity local and dispatchVia evaluate relative to senderEnvironmentId on a shared server', () => {
+  const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { orchestra: 50, tkol: 50 } };
+  const orchestra = host('orchestra', 0.5, { nicelyConfigured: true, nicely: nicely({ mem_backstop: true }) });
+  const tkol = host('tkol', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 2, mem_budget_mb: 27648, mem_avail_mb: 9600, mem_pressure: 'normal' }) });
+
+  // Server runs on tkol (localId='tkol'), but caller is a coordinator on orchestra (senderEnvironmentId='orchestra').
+  const localOnly = choosePlacement(
+    { ...input, hostAffinity: 'local', senderEnvironmentId: 'orchestra' },
+    eqPrefs,
+    [orchestra, tkol],
+    'tkol',
+    1000,
+  );
   assert.equal(localOnly.status, 'unavailable');
-  assert.equal(localOnly.retryAfterSeconds, 120);
+  assert.ok(localOnly.retryAfterSeconds > 0);
 
-  // sub_coordinator dispatchMode unlocks remote worktree placement without T3 remoteDelegatedWorktrees capability.
-  const bridged = choosePlacement({ ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' }, eqPrefs, [orchestra, tkol], 'orchestra', 1000);
+  // Calling from orchestra and landing on tkol must report dispatchVia='sub_coordinator'.
+  const bridged = choosePlacement(
+    { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator', senderEnvironmentId: 'orchestra' },
+    eqPrefs,
+    [orchestra, tkol],
+    'tkol',
+    1000,
+  );
   assert.equal(bridged.status, 'selected');
   assert.equal(bridged.target.environmentId, 'tkol');
   assert.equal(bridged.dispatchVia, 'sub_coordinator');
+
+  // Calling from tkol and landing on tkol must report dispatchVia='delegate_task'.
+  const direct = choosePlacement(
+    { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator', senderEnvironmentId: 'tkol' },
+    eqPrefs,
+    [orchestra, tkol],
+    'tkol',
+    1000,
+  );
+  assert.equal(direct.status, 'selected');
+  assert.equal(direct.target.environmentId, 'tkol');
+  assert.equal(direct.dispatchVia, 'delegate_task');
 });
 
-test('Monday 12/7 Wave 1 burst replay: 10 builds in 22s split 7 orchestra / 3 tkol under pending CPU/MB reservations, then defer when full', () => {
+test('burst replay splits builds across both hosts without overcommitting capacity, then defers when full', () => {
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { orchestra: 50, tkol: 50 } };
-  const orchestra = host('orchestra', 0.06, { nicely: nicely({ cpus_nominal: 24, cpus_pool: 21, mem_budget_mb: 23873, mem_avail_mb: 20500 }) });
-  const tkol = host('tkol', 0.18, { nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, mem_budget_mb: 27648, mem_avail_mb: 9675, mem_pressure: 'normal' }) });
+  const orchAvailMem = 20500;
+  const tkolAvailMem = 9675;
+  const orchestra = host('orchestra', 0.06, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 24, cpus_pool: 21, cores_busy: 1.5, mem_budget_mb: 23873, mem_avail_mb: orchAvailMem }) });
+  const tkol = host('tkol', 0.18, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 2, mem_budget_mb: 27648, mem_avail_mb: tkolAvailMem, mem_pressure: 'normal' }) });
 
   const pending = new Map();
   const picks = [];
-  for (let i = 0; i < 10; i++) {
+  let deferred = null;
+  for (let i = 0; i < 20; i++) {
     const res = choosePlacement(
       { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' },
       eqPrefs,
       [orchestra, tkol],
       'orchestra',
-      1000 + i * 2000,
+      1000 + i * 1000,
       { pendingDemandByHost: pending },
     );
-    assert.equal(res.status, 'selected', `slice ${i + 1} should be selected`);
+    if (res.status === 'unavailable') {
+      deferred = res;
+      break;
+    }
+    assert.equal(res.status, 'selected');
     const envId = res.target.environmentId;
     picks.push(envId);
     const cur = pending.get(envId) ?? { cpus: 0, memMb: 0, count: 0 };
     pending.set(envId, { cpus: cur.cpus + 2.5, memMb: cur.memMb + 3072, count: cur.count + 1 });
   }
 
-  const orchCount = picks.filter(p => p === 'orchestra').length;
-  const tkolCount = picks.filter(p => p === 'tkol').length;
-  assert.equal(orchCount, 7);
-  assert.equal(tkolCount, 3);
-  assert.equal(picks[0], 'orchestra');
+  // Behavioral invariants: both hosts share load, neither exceeds its available memory, and overflow defers.
+  assert.ok(picks.includes('orchestra'));
   assert.ok(picks.includes('tkol'));
-
-  // 11th slice after both hosts' projected memory is exhausted must defer with retryAfterSeconds.
-  const overflow = choosePlacement(
-    { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' },
-    eqPrefs,
-    [orchestra, tkol],
-    'orchestra',
-    25_000,
-    { pendingDemandByHost: pending },
-  );
-  assert.equal(overflow.status, 'unavailable');
-  assert.equal(overflow.retryAfterSeconds, 120);
+  assert.ok((pending.get('orchestra')?.memMb ?? 0) <= orchAvailMem);
+  assert.ok((pending.get('tkol')?.memMb ?? 0) <= tkolAvailMem);
+  assert.ok(deferred, 'burst should eventually defer once projected headroom is exhausted');
+  assert.ok(deferred.retryAfterSeconds > 0);
 });

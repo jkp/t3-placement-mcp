@@ -2,11 +2,16 @@ import * as z from 'zod/v4';
 
 export const nicelyStatusSchema = z.object({
   schema_version: z.number().int().positive().optional(),
+  version: z.string().optional(),
   host: z.string().min(1).optional(),
+  pid: z.number().int().positive().optional(),
+  sched: z.string().optional(),
   ts_ms: z.number().finite(),
   cpus_nominal: z.number().positive(),
   cpus_pool: z.number().nonnegative(),
   cpus_used: z.number().nonnegative(),
+  cpus_outside: z.number().nonnegative().nullable().optional(),
+  cpus_competing: z.number().nonnegative().nullable().optional(),
   cores_busy: z.number().nonnegative().nullable().optional(),
   mem_budget_mb: z.number().nonnegative(),
   mem_reserved_mb: z.number().nonnegative(),
@@ -38,6 +43,13 @@ export async function fetchNicelyStatus(rawUrl, { timeoutMs = 2000 } = {}) {
     redirect: 'error',
   });
   if (!response.ok) throw new Error('Nicely status failed: HTTP ' + response.status);
-  const json = await response.json();
-  return nicelyStatusSchema.parse(json);
+  let json;
+  try {
+    json = await response.json();
+  } catch {
+    throw new Error('Nicely status returned invalid JSON');
+  }
+  const parsed = nicelyStatusSchema.safeParse(json);
+  if (!parsed.success) throw new Error('Nicely status payload failed schema validation');
+  return parsed.data;
 }
