@@ -39,6 +39,9 @@ const configSchema = z.object({
   preferencesFile: z.string().min(1),
   localEnvironmentId: z.string().min(1),
   reservationsFile: z.string().min(1).nullable().optional(),
+  http: z.object({
+    allowedHosts: z.array(z.string().min(1)).optional(),
+  }).optional(),
   eligibilityCacheTtlMs: z.number().int().nonnegative().optional(),
   errorCacheTtlMs: z.number().int().nonnegative().optional(),
   workloadEstimates: z.object({

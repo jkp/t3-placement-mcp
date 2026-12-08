@@ -1,4 +1,7 @@
 import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   createMcpHandler,
@@ -93,10 +96,20 @@ export async function startHttpServer({
     throw new Error(`Invalid HTTP port: ${port}`);
   }
 
-  const permittedHostnames = [...new Set([...localhostAllowedHostnames(), ...allowedHosts])];
+  let configAllowedHosts = [];
+  try {
+    const resolvedPath = configPath ?? join(homedir(), '.config/t3-placement-mcp/config.json');
+    const parsed = JSON.parse(await readFile(resolvedPath, 'utf8'));
+    if (Array.isArray(parsed?.http?.allowedHosts)) {
+      configAllowedHosts = parsed.http.allowedHosts.filter(h => typeof h === 'string' && h.trim()).map(h => h.trim());
+    }
+  } catch {}
+
+  const allAllowedHosts = [...new Set([...allowedHosts, ...configAllowedHosts])];
+  const permittedHostnames = [...new Set([...localhostAllowedHostnames(), ...allAllowedHosts])];
   const permittedOrigins = [
     ...localhostAllowedOrigins(),
-    ...allowedHosts.map(h => `https://${h}`),
+    ...allAllowedHosts.map(h => `https://${h}`),
   ];
 
   const mcpHandler = createMcpHandler(() => createPlacementServer({ configPath }), {
