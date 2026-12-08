@@ -116,11 +116,11 @@ function getReservationStore(reservationsFile) {
 }
 
 async function collectRemote(host) {
-  const timeoutMs = host.t3TimeoutMs ?? 20000;
+  const timeoutMs = host.t3TimeoutMs ?? 10000;
   const collector = await readFile(new URL('./collector.mjs', import.meta.url), 'utf8');
   const code = collector + '\ntry { console.log(JSON.stringify(await collectLocal(' + JSON.stringify({ baseDir: host.baseDir, sessionFile: host.sessionFile, timeoutMs }) + '))); } catch { console.error("Remote T3 read failed; check service and read-only session"); process.exitCode = 1; }';
   return new Promise((resolve, reject) => {
-    const child = execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', host.ssh, 'node', '--input-type=module'], { timeout: timeoutMs + 10000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+    const child = execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', host.ssh, 'node', '--input-type=module'], { timeout: timeoutMs + 2000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
       if (error) reject(new Error('Remote host read failed; check SSH, T3 and its read-only session'));
       else { try { resolve(JSON.parse(stdout)); } catch { reject(new Error('Invalid remote T3 response')); } }
     });
@@ -224,68 +224,63 @@ export async function choose(input, configPath) {
   const shouldReserve = Boolean(store) && (input.reserve ?? true);
   const errorCacheTtlMs = config.errorCacheTtlMs ?? 10_000;
 
-  const hosts = await Promise.all(config.hosts.map(async host => {
+  // Phase 1: collect T3 eligibility/resources for all hosts in parallel.
+  const t3Entries = await Promise.all(config.hosts.map(async host => {
+    const hasNicely = Boolean(host.nicelyStatusUrl);
     const needsSenderCap = input.isolation === 'worktree' && (input.dispatchMode ?? 'delegate_task') !== 'sub_coordinator' && host.environmentId === senderId;
     if ((preferences.loadBalancingWeights[host.environmentId] ?? 50) === 0 && !needsSenderCap) {
-      return { ...host, nicelyConfigured: Boolean(host.nicelyStatusUrl), error: 'manual-only weight' };
+      return { host, entry: { ...host, nicelyConfigured: hasNicely, error: 'manual-only weight' }, skipNicely: true };
     }
-    const hasNicely = Boolean(host.nicelyStatusUrl);
     const eligibilityTtlMs = hasNicely ? (config.eligibilityCacheTtlMs ?? 60_000) : 0;
-
-    const [t3Result, nicelyResult] = await Promise.all([
-      collectT3Host(host, {
+    try {
+      const value = await collectT3Host(host, {
         useEligibilityCache: hasNicely,
         eligibilityTtlMs,
         errorCacheTtlMs,
         now,
-      }).then(
-        value => ({ ok: true, value }),
-        error => ({ ok: false, error }),
-      ),
-      hasNicely
-        ? fetchNicelyStatus(host.nicelyStatusUrl).then(
-            value => ({ ok: true, value: { ...value, receivedAt: Date.now() } }),
-            error => ({ ok: false, error }),
-          )
-        : Promise.resolve(null),
-    ]);
-
-    if (!t3Result.ok) {
-      const error = t3Result.error;
+      });
+      return { host, entry: { ...value, nicelyConfigured: hasNicely }, eligibilityTtlMs, skipNicely: false };
+    } catch (error) {
       return {
-        environmentId: host.environmentId,
-        label: host.label,
-        nicelyConfigured: hasNicely,
-        error: error instanceof z.ZodError
-          ? 'Invalid T3 resource snapshot'
-          : typeof error?.code === 'string'
-            ? 'T3 state or credential file unavailable'
-            : sanitizeErrorMessage(error, 'T3 host read failed'),
+        host,
+        entry: {
+          environmentId: host.environmentId,
+          label: host.label,
+          nicelyConfigured: hasNicely,
+          error: error instanceof z.ZodError
+            ? 'Invalid T3 resource snapshot'
+            : typeof error?.code === 'string'
+              ? 'T3 state or credential file unavailable'
+              : sanitizeErrorMessage(error, 'T3 host read failed'),
+        },
+        skipNicely: true,
       };
     }
+  }));
 
-    let hostEntry = { ...t3Result.value, nicelyConfigured: hasNicely };
-    if (nicelyResult) {
-      if (nicelyResult.ok) {
-        hostEntry.nicely = nicelyResult.value;
-      } else {
-        const nicelyError = sanitizeErrorMessage(nicelyResult.error, 'Nicely status unavailable');
-        hostEntry.nicelyError = nicelyError;
-        // Eligibility came from cache (no fresh T3 resources); fetch fresh T3 resources for fallback.
-        if (hostEntry.fromEligibilityCache || !hostEntry.resources) {
-          try {
-            const fresh = await collectT3Host(host, {
-              useEligibilityCache: false,
-              eligibilityTtlMs,
-              errorCacheTtlMs: 0,
-              now: Date.now(),
-            });
-            hostEntry = { ...fresh, nicelyConfigured: hasNicely, nicelyError };
-          } catch {}
-        }
+  // Phase 2: fetch live nicely telemetry after T3 eligibility so a slow/offline peer never ages out a healthy peer's reading.
+  const hosts = await Promise.all(t3Entries.map(async ({ host, entry, eligibilityTtlMs, skipNicely }) => {
+    if (skipNicely || !host.nicelyStatusUrl) return entry;
+    try {
+      const status = await fetchNicelyStatus(host.nicelyStatusUrl);
+      return { ...entry, nicely: { ...status, receivedAt: Date.now() } };
+    } catch (error) {
+      const nicelyError = sanitizeErrorMessage(error, 'Nicely status unavailable');
+      let hostEntry = { ...entry, nicelyError };
+      // Refresh T3 resources if eligibility came from cache or aged while waiting on peers so fallback is fresh.
+      if (hostEntry.fromEligibilityCache || !hostEntry.resources || (Date.now() - (hostEntry.receivedAt ?? 0) > 10_000)) {
+        try {
+          const fresh = await collectT3Host(host, {
+            useEligibilityCache: false,
+            eligibilityTtlMs,
+            errorCacheTtlMs: 0,
+            now: Date.now(),
+          });
+          hostEntry = { ...fresh, nicelyConfigured: true, nicelyError };
+        } catch {}
       }
+      return hostEntry;
     }
-    return hostEntry;
   }));
 
   const workload = input.workload ?? (input.isolation === 'worktree' ? 'build' : 'light');
