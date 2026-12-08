@@ -231,3 +231,36 @@ test('burst replay splits builds across both hosts without overcommitting capaci
   assert.ok(deferred, 'burst should eventually defer once projected headroom is exhausted');
   assert.ok(deferred.retryAfterSeconds > 0);
 });
+
+test('localPreferenceFactor keeps work on the calling host on ties and close calls, but still spills when remote has clearly more headroom', () => {
+  const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { tkol: 50, orchestra: 50 } };
+  // Close call: orchestra raw score is ~15% higher than tkol (within default 1.25x local margin).
+  const tkolClose = host('tkol', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 0, mem_budget_mb: 20000, mem_avail_mb: 16000, mem_pressure: 'normal' }) });
+  const orchClose = host('orchestra', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 11.5, cores_busy: 0, mem_budget_mb: 20000, mem_avail_mb: 16000, mem_pressure: 'psi 0.00%' }) });
+
+  const stayLocal = choosePlacement(
+    { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator', senderEnvironmentId: 'tkol' },
+    eqPrefs,
+    [tkolClose, orchClose],
+    'tkol',
+    1000,
+  );
+  assert.equal(stayLocal.status, 'selected');
+  assert.equal(stayLocal.target.environmentId, 'tkol');
+  assert.equal(stayLocal.dispatchVia, 'delegate_task');
+  const tkolDiag = stayLocal.candidates.find(c => c.environmentId === 'tkol');
+  assert.ok(tkolDiag.effectiveScore > tkolDiag.score);
+
+  // Clear gap: orchestra has >3x tkol's headroom -> spills to orchestra even with 1.25x local margin.
+  const orchWide = host('orchestra', 0.05, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 24, cpus_pool: 24, cores_busy: 0, mem_budget_mb: 24000, mem_avail_mb: 24000, mem_pressure: 'psi 0.00%' }) });
+  const spillRemote = choosePlacement(
+    { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator', senderEnvironmentId: 'tkol' },
+    eqPrefs,
+    [tkolClose, orchWide],
+    'tkol',
+    1000,
+  );
+  assert.equal(spillRemote.status, 'selected');
+  assert.equal(spillRemote.target.environmentId, 'orchestra');
+  assert.equal(spillRemote.dispatchVia, 'sub_coordinator');
+});

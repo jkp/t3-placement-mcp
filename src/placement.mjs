@@ -12,6 +12,7 @@ export const DEFAULT_SCORING_CONFIG = {
   memPsiWarnPct: 5,
   memPsiCriticalPct: 20,
   t3FallbackPenalty: 0.5,
+  localPreferenceFactor: 1.25,
   retryAfterSeconds: 120,
 };
 
@@ -258,10 +259,16 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     // Prefer healthy nicely-backed hosts over degraded t3_fallback hosts whenever any nicely host is eligible.
     const eligibleHealthy = candidates.filter(c => c.eligible && !c.degraded);
     const pool = eligibleHealthy.length > 0 ? eligibleHealthy : candidates.filter(c => c.eligible);
-    let bestScore = 0;
+    const localFactor = cfg.localPreferenceFactor ?? 1;
+    let bestEffective = 0;
+    let bestIsLocal = false;
     for (const c of pool) {
-      if (c.score > bestScore) {
-        bestScore = c.score;
+      const isLocal = c.environmentId === senderId;
+      const effective = Number((c.score * (isLocal ? localFactor : 1)).toFixed(3));
+      c.effectiveScore = effective;
+      if (effective > bestEffective || (effective === bestEffective && isLocal && !bestIsLocal)) {
+        bestEffective = effective;
+        bestIsLocal = isLocal;
         selectedId = c.environmentId;
       }
     }
@@ -279,6 +286,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     loadSource: c.loadSource,
     ...(c.nicelyError ? { nicelyError: c.nicelyError } : {}),
     ...(c.score !== null ? { score: c.score } : {}),
+    ...(c.effectiveScore !== undefined && c.effectiveScore !== c.score ? { effectiveScore: c.effectiveScore } : {}),
     ...(c.headroom ? {
       projectedFreeCpus: c.headroom.projectedFreeCpus ?? null,
       projectedFreeMemMb: c.headroom.projectedFreeMemMb ?? null,

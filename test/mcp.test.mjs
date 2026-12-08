@@ -89,11 +89,13 @@ test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:fals
 
   const configPath = join(orchestra.root, 'v2-config.json');
   const reservationsFile = join(orchestra.root, 'reservations.json');
+  const decisionsLogFile = join(orchestra.root, 'decisions.jsonl');
   await writeFile(orchestra.prefsPath, JSON.stringify({ loadBalancingEnabled: true, loadBalancingWeights: { orchestra: 50, tkol: 50 } }));
   await writeFile(configPath, JSON.stringify({
     preferencesFile: orchestra.prefsPath,
     localEnvironmentId: 'orchestra',
     reservationsFile,
+    decisionsLogFile,
     hosts: [
       { environmentId: 'orchestra', label: 'orchestra', t3Origin: orchestra.origin, sessionFile: orchestra.sessionFile, nicelyStatusUrl: `${nicelyOrigin}/orchestra/v1/status` },
       { environmentId: 'tkol', label: 'tkol', t3Origin: tkol.origin, sessionFile: tkol.sessionFile, nicelyStatusUrl: `${nicelyOrigin}/tkol/v1/status` },
@@ -163,6 +165,13 @@ test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:fals
   const fallbackOrch = fallbackRes.candidates.find(c => c.environmentId === 'orchestra');
   assert.equal(fallbackOrch.loadSource, 't3_fallback');
   assert.match(fallbackOrch.nicelyError ?? '', /503/);
+
+  // Verify decisions.jsonl logged every placement decision cleanly without leaking tokens.
+  const logLines = (await readFile(decisionsLogFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(logLines.length >= 14);
+  assert.ok(logLines.some(entry => entry.status === 'selected' && entry.reservationId));
+  assert.ok(logLines.some(entry => entry.status === 'unavailable' && entry.retryAfterSeconds > 0));
+  assert.equal(JSON.stringify(logLines).includes('Bearer'), false);
 });
 
 test('end-to-end: host without nicelyStatusUrl never uses stale cached T3 resources even if eligibilityCacheTtlMs is high', async t => {

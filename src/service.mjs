@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, appendFile, mkdir } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -39,6 +39,7 @@ const configSchema = z.object({
   preferencesFile: z.string().min(1),
   localEnvironmentId: z.string().min(1),
   reservationsFile: z.string().min(1).nullable().optional(),
+  decisionsLogFile: z.string().min(1).nullable().optional(),
   http: z.object({
     allowedHosts: z.array(z.string().min(1)).optional(),
   }).optional(),
@@ -59,6 +60,7 @@ const configSchema = z.object({
     memPsiWarnPct: z.number().positive().max(100).optional(),
     memPsiCriticalPct: z.number().positive().max(100).optional(),
     t3FallbackPenalty: z.number().positive().max(1).optional(),
+    localPreferenceFactor: z.number().min(1).max(10).optional(),
     retryAfterSeconds: z.number().int().positive().optional(),
   }).optional(),
   hosts: z.array(z.object({
@@ -116,6 +118,14 @@ function resolveReservationsFile(resolvedConfigPath, config) {
 
 function getReservationStore(reservationsFile) {
   return reservationsFile ? new ReservationStore(reservationsFile) : null;
+}
+
+async function appendDecisionLog(logFile, record) {
+  if (!logFile) return;
+  try {
+    await mkdir(dirname(logFile), { recursive: true, mode: 0o700 });
+    await appendFile(logFile, JSON.stringify(record) + '\n', { mode: 0o600 });
+  } catch {}
 }
 
 async function collectRemote(host) {
@@ -334,7 +344,41 @@ export async function choose(input, configPath) {
     return decision;
   };
 
-  return store ? store.withLock(evaluateAndMaybeReserve) : evaluateAndMaybeReserve();
+  const result = await (store ? store.withLock(evaluateAndMaybeReserve) : evaluateAndMaybeReserve());
+
+  if (config.decisionsLogFile) {
+    await appendDecisionLog(config.decisionsLogFile, {
+      ts: new Date().toISOString(),
+      senderEnvironmentId: senderId,
+      repository: input.repository,
+      providerInstanceId: input.providerInstanceId,
+      model: input.model,
+      isolation: input.isolation,
+      workload,
+      dispatchMode: input.dispatchMode ?? 'delegate_task',
+      reserve: shouldReserve,
+      status: result.status,
+      selectedEnvironmentId: result.target?.environmentId ?? null,
+      selectedLabel: result.label ?? null,
+      dispatchVia: result.dispatchVia ?? null,
+      loadSource: result.loadSource ?? null,
+      retryAfterSeconds: result.retryAfterSeconds ?? null,
+      reservationId: result.reservation?.reservationId ?? null,
+      candidates: (result.candidates ?? []).map(c => ({
+        label: c.label,
+        eligible: c.eligible,
+        loadSource: c.loadSource,
+        score: c.score ?? null,
+        effectiveScore: c.effectiveScore ?? null,
+        projectedFreeCpus: c.projectedFreeCpus ?? null,
+        projectedFreeMemMb: c.projectedFreeMemMb ?? null,
+        pendingCount: c.pendingCount ?? 0,
+        reason: c.reason ?? null,
+      })),
+    });
+  }
+
+  return result;
 }
 
 export async function confirmPlacement(input, configPath) {
