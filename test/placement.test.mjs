@@ -263,4 +263,21 @@ test('localPreferenceFactor keeps work on the calling host on ties and close cal
   assert.equal(spillRemote.status, 'selected');
   assert.equal(spillRemote.target.environmentId, 'orchestra');
   assert.equal(spillRemote.dispatchVia, 'sub_coordinator');
+  assert.equal(spillRemote.singleHostRepo, false);
+});
+
+test('singleHostRepo is true when only one configured host has the repository registered', () => {
+  const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { tkol: 50, orchestra: 50 } };
+  const tkolFull = host('tkol', 0.9, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 7, cpus_used: 7, cores_busy: 14, mem_budget_mb: 27648, mem_avail_mb: 9000, mem_pressure: 'normal' }) });
+  const orchNoRepo = host('orchestra', 0.1, { projects: [], nicelyConfigured: true, nicely: nicely() });
+
+  const unavail = choosePlacement({ ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' }, eqPrefs, [tkolFull, orchNoRepo], 'tkol', 1000);
+  assert.equal(unavail.status, 'unavailable');
+  assert.equal(unavail.singleHostRepo, true);
+  assert.ok(unavail.retryAfterSeconds > 0);
+
+  const tkolFree = host('tkol', 0.1, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 12, cpus_used: 0, cores_busy: 1, mem_budget_mb: 27648, mem_avail_mb: 12000, mem_pressure: 'normal' }) });
+  const avail = choosePlacement({ ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' }, eqPrefs, [tkolFree, orchNoRepo], 'tkol', 1000);
+  assert.equal(avail.status, 'selected');
+  assert.equal(avail.singleHostRepo, true);
 });

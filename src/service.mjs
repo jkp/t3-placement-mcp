@@ -362,6 +362,7 @@ export async function choose(input, configPath) {
       selectedLabel: result.label ?? null,
       dispatchVia: result.dispatchVia ?? null,
       loadSource: result.loadSource ?? null,
+      singleHostRepo: result.singleHostRepo ?? null,
       retryAfterSeconds: result.retryAfterSeconds ?? null,
       reservationId: result.reservation?.reservationId ?? null,
       candidates: (result.candidates ?? []).map(c => ({

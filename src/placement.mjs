@@ -298,11 +298,15 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     ...(c.nicely ? { nicely: c.nicely } : {}),
   }));
 
+  const registeredRepoHostCount = candidates.filter(c => Boolean(c.project)).length;
+  const singleHostRepo = registeredRepoHostCount === 1;
+
   if (!selected) {
     const capacityBlocked = candidates.some(c => c.capacityBlocked === true);
     return {
       status: 'unavailable',
       reason: 'No eligible host. Defer the launch; do not silently fall back locally.',
+      singleHostRepo,
       ...(capacityBlocked ? { retryAfterSeconds: cfg.retryAfterSeconds } : {}),
       candidates: diagnostics,
     };
@@ -324,6 +328,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     dispatchVia,
     loadSource: selected.loadSource,
     label: selected.label,
+    singleHostRepo,
     selectedAt: now,
     expiresAt: now + 15000,
     limitation: useProjectedScorer
