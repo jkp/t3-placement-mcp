@@ -516,11 +516,19 @@ export function startSnoozeKeeper({
               inFlightThreads.delete(threadId);
               sawSnoozeEchoDuringFlight.delete(threadId);
               deferredCandidate.delete(threadId);
+              if (stopped) return;
               const msg = err?.message ?? String(err);
-              const prev = threadBackoff.get(threadId);
-              threadBackoff.set(threadId, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
-              if (prev?.lastMessage !== msg) {
-                logger.error(`[t3-snooze-keeper] failed to snooze ${threadId}: ${msg}`);
+              const isTransportDrop =
+                socket.readyState !== WebSocket.OPEN || /WebSocket|socket not open/i.test(msg);
+              if (!isTransportDrop) {
+                const prev = threadBackoff.get(threadId);
+                threadBackoff.set(threadId, {
+                  untilMs: Date.now() + errorBackoffMs,
+                  lastMessage: msg,
+                });
+                if (prev?.lastMessage !== msg) {
+                  logger.error(`[t3-snooze-keeper] failed to snooze ${threadId}: ${msg}`);
+                }
               }
               if (AUTH_ERROR_RE.test(msg)) {
                 keeper.invalidateVerification();
@@ -594,6 +602,12 @@ export function startSnoozeKeeper({
 
         const heartbeat = setInterval(async () => {
           if (stopped || socket.readyState !== WebSocket.OPEN) return;
+          if (Date.now() >= session.expiresAtMs) {
+            keeper.invalidateVerification();
+            logErrorOnce('snooze-keeper session expired; reconnecting to reload credentials');
+            try { socket.close(); } catch {}
+            return;
+          }
           // If the session file was rotated on disk, reconnect smoothly to pick up the fresh token.
           try {
             const info = await stat(keeper.sessionFile);

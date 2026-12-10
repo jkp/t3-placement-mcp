@@ -401,14 +401,49 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   await waitFor(() => wsConnections >= 2 && snoozeCommands.length === 3);
   assert.equal(snoozeCommands[2].threadId, 'mcp:launch:sub-after-drop');
 
-  // 5. Dead/unresponsive socket (no Pong) triggers heartbeat timeout reconnect.
+  // 5. Transport drop mid-dispatch does NOT poison threadBackoff: reconnect immediately snoozes it.
+  let dropNextDispatch = true;
+  const origDispatchCount = snoozeCommands.length;
+  // Re-attach handler check via a thread that triggers a disconnect before reply.
+  snapshotThreads.push(makeThread({ id: 'mcp:launch:sub-mid-drop', title: '↳ mid-drop sub' }));
+  const prevOnMessage = activeServerSocket.listeners('message')[0];
+  activeServerSocket.removeListener('message', prevOnMessage);
+  activeServerSocket.on('message', raw => {
+    const first = JSON.parse(String(raw).trim().split('\n')[0]);
+    if (dropNextDispatch && first._tag === 'Request' && first.tag === 'orchestration.dispatchCommand') {
+      dropNextDispatch = false;
+      activeServerSocket.close();
+      return;
+    }
+    prevOnMessage(raw);
+  });
+  activeServerSocket.send(
+    JSON.stringify({
+      _tag: 'Chunk',
+      requestId: subRequestId,
+      values: [
+        {
+          kind: 'thread.updated',
+          sequence: 110,
+          location: 'active',
+          thread: { ...snapshotThreads[snapshotThreads.length - 1] },
+        },
+      ],
+    }) + '\n',
+  );
+  await waitFor(() => snoozeCommands.length === origDispatchCount + 1, 2500);
+  assert.equal(snoozeCommands[snoozeCommands.length - 1].threadId, 'mcp:launch:sub-mid-drop');
+
+  // 6. Dead/unresponsive socket (no Pong) triggers heartbeat timeout reconnect.
   const connBeforeDead = wsConnections;
   respondToPing = false;
   await waitFor(() => wsConnections > connBeforeDead, 2500);
   respondToPing = true;
 
-  // 6. Clean stop sends Interrupt and closes socket.
+  // 7. Clean stop sends Interrupt, closes socket, and logs no false failure.
+  const failLogsBeforeStop = logs.filter(l => l.includes('failed to snooze')).length;
   await handle.stop();
   assert.equal(interruptReceived, true);
   assert.equal(httpShellCalls, 0);
+  assert.equal(logs.filter(l => l.includes('failed to snooze')).length, failLogsBeforeStop);
 });
