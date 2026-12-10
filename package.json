@@ -10,6 +10,7 @@
     "test": "node --test test/*.test.mjs",
     "start": "node src/server.mjs",
     "start:http": "node src/http-server.mjs",
+    "start:snooze-keeper": "node src/snooze-keeper.mjs",
     "choose": "node src/cli.mjs"
   },
   "dependencies": {
