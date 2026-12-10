@@ -10,7 +10,7 @@ export const INDEFINITE_SNOOZE_UNTIL = '9999-12-31T23:59:59.000Z';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const REQUIRED_SCOPES = new Set(['orchestration:read', 'orchestration:operate']);
 const SUB_TITLE_RE = /^(?:↳(?:\s|$)|sub:)/i;
-const SIDEQUEST_TITLE_RE = /^(?:◇(?:\s|$)|sidequest:)/i;
+const AUTH_ERROR_RE = /unauth|forbidden|invalid session|expired|401|403/i;
 
 export function validateLoopbackOrigin(rawOrigin) {
   const origin = new URL(rawOrigin);
@@ -50,7 +50,6 @@ function formatExitCause(exit) {
 export function selectThreadsToSnooze(
   threads,
   {
-    snoozeSidequests = true,
     snoozedUntil = INDEFINITE_SNOOZE_UNTIL,
   } = {},
 ) {
@@ -69,7 +68,7 @@ export function selectThreadsToSnooze(
     // Only act when snoozedUntil is unset (newly launched or cleared to null by t3_thread_send).
     if (thread.snoozedUntil != null) continue;
 
-    // If Jamie has ever typed directly into this thread (sub or sidequest), leave it visible.
+    // If Jamie has ever typed directly into this thread, leave it visible.
     if (thread.latestUserAuthoredMessageAt != null) continue;
 
     const title = typeof thread.title === 'string' ? thread.title.trim() : '';
@@ -79,17 +78,6 @@ export function selectThreadsToSnooze(
         title,
         kind: 'sub',
         reason: 'sub_coordinator_auto_snooze',
-        snoozedUntil,
-      });
-      continue;
-    }
-
-    if (snoozeSidequests && SIDEQUEST_TITLE_RE.test(title)) {
-      targets.push({
-        threadId: thread.id,
-        title,
-        kind: 'sidequest',
-        reason: 'autonomous_sidequest_auto_snooze',
         snoozedUntil,
       });
     }
@@ -147,17 +135,18 @@ async function loadOperateSession(sessionFile) {
     throw new Error('The snooze-keeper session file must be owned by this user with mode 0600');
   }
   const session = JSON.parse(await readFile(sessionFile, 'utf8'));
+  const expiresAtMs = Date.parse(session.expiresAt);
   if (
     !hasExactOperateScopes(session.scopes) ||
     typeof session.token !== 'string' ||
     !session.token ||
-    !(Date.parse(session.expiresAt) > Date.now())
+    !(expiresAtMs > Date.now())
   ) {
     throw new Error(
       'A valid, unexpired session scoped strictly to orchestration:read + orchestration:operate is required',
     );
   }
-  return { token: session.token, mtimeMs: info.mtimeMs };
+  return { token: session.token, mtimeMs: info.mtimeMs, expiresAtMs };
 }
 
 async function appendAuditLog(logFile, entry) {
@@ -167,13 +156,40 @@ async function appendAuditLog(logFile, entry) {
   await chmod(logFile, 0o600).catch(() => {});
 }
 
+async function openWebSocket(wsUrl, timeoutMs) {
+  const socket = new WebSocket(wsUrl);
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        socket.close();
+        reject(new Error('T3 WebSocket connect timed out'));
+      }, timeoutMs);
+      const cleanup = () => {
+        clearTimeout(timer);
+        socket.removeEventListener('open', onOpen);
+        socket.removeEventListener('error', onError);
+        socket.removeEventListener('close', onClose);
+      };
+      const onOpen = () => { cleanup(); resolve(); };
+      const onError = () => { cleanup(); reject(new Error('T3 WebSocket connect failed')); };
+      const onClose = () => { cleanup(); reject(new Error('T3 WebSocket closed during connect')); };
+      socket.addEventListener('open', onOpen);
+      socket.addEventListener('error', onError);
+      socket.addEventListener('close', onClose);
+    });
+    return socket;
+  } catch (err) {
+    try { socket.close(); } catch {}
+    throw err;
+  }
+}
+
 export function createSnoozeKeeper({
   baseDir = process.env.T3CODE_HOME?.trim() || join(homedir(), '.t3'),
   sessionFile = process.env.T3_SNOOZE_SESSION_FILE?.trim() ||
     join(homedir(), '.local/state/t3-placement-mcp/snooze-session.json'),
   logFile = process.env.T3_SNOOZE_LOG_FILE?.trim() ||
     join(homedir(), '.local/state/t3-placement-mcp/snooze-keeper.jsonl'),
-  snoozeSidequests = process.env.T3_SNOOZE_SIDEQUESTS !== '0',
   snoozedUntil = INDEFINITE_SNOOZE_UNTIL,
   timeoutMs = 15000,
   origin: explicitOrigin = null,
@@ -188,7 +204,7 @@ export function createSnoozeKeeper({
     return validateLoopbackOrigin(runtime.origin);
   }
 
-  async function reconcileOnce({ nowMs = Date.now(), skipThreadIds = null } = {}) {
+  async function prepareConnection() {
     const [origin, session] = await Promise.all([
       resolveOrigin(),
       loadOperateSession(sessionFile),
@@ -219,13 +235,37 @@ export function createSnoozeKeeper({
       verifiedKey = cacheKey;
     }
 
+    return { origin, session, request };
+  }
+
+  async function connectRpcSocket() {
+    const { origin, session, request } = await prepareConnection();
+    const ticket = await request('/api/auth/websocket-ticket/rpc', 'POST');
+    const wsUrl = new URL('/ws', origin);
+    wsUrl.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
+    wsUrl.searchParams.set('orchestrationProtocol', '2');
+    wsUrl.searchParams.set('wsTicket', ticket.ticket);
+    const socket = await openWebSocket(wsUrl, timeoutMs);
+    return { socket, origin, session };
+  }
+
+  function invalidateVerification() {
+    verifiedKey = null;
+  }
+
+  async function recordAudit(target, nowMs = Date.now()) {
+    await appendAuditLog(logFile, {
+      ts: new Date(nowMs).toISOString(),
+      ...target,
+    }).catch(() => {});
+  }
+
+  async function reconcileOnce({ nowMs = Date.now(), skipThreadIds = null } = {}) {
+    const { origin, request } = await prepareConnection();
     const shell = await request(
       '/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true',
     );
-    const allTargets = selectThreadsToSnooze(shell.threads, {
-      snoozeSidequests,
-      snoozedUntil,
-    });
+    const allTargets = selectThreadsToSnooze(shell.threads, { snoozedUntil });
     const targets = skipThreadIds
       ? allTargets.filter(t => !skipThreadIds.has(t.threadId))
       : allTargets;
@@ -243,19 +283,10 @@ export function createSnoozeKeeper({
     wsUrl.searchParams.set('orchestrationProtocol', '2');
     wsUrl.searchParams.set('wsTicket', ticket.ticket);
 
-    const socket = new WebSocket(wsUrl);
+    const socket = await openWebSocket(wsUrl, timeoutMs);
     const snoozed = [];
     const errors = [];
     try {
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          socket.close();
-          reject(new Error('T3 WebSocket connect timed out'));
-        }, timeoutMs);
-        socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
-        socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('T3 WebSocket connect failed')); }, { once: true });
-      });
-
       let reqId = 0;
       for (const target of targets) {
         if (socket.readyState !== WebSocket.OPEN) {
@@ -276,10 +307,7 @@ export function createSnoozeKeeper({
             timeoutMs,
           );
           snoozed.push(target);
-          await appendAuditLog(logFile, {
-            ts: new Date(nowMs).toISOString(),
-            ...target,
-          }).catch(() => {});
+          await recordAudit(target, nowMs);
         } catch (err) {
           errors.push({ threadId: target.threadId, error: err?.message ?? String(err) });
         }
@@ -295,81 +323,424 @@ export function createSnoozeKeeper({
     };
   }
 
-  return { reconcileOnce };
+  return {
+    reconcileOnce,
+    connectRpcSocket,
+    invalidateVerification,
+    recordAudit,
+    snoozedUntil,
+    timeoutMs,
+    sessionFile,
+  };
 }
 
 export function startSnoozeKeeper({
-  intervalMs = process.env.T3_SNOOZE_INTERVAL_MS?.trim()
-    ? Number(process.env.T3_SNOOZE_INTERVAL_MS)
-    : 5000,
+  heartbeatMs = process.env.T3_SNOOZE_HEARTBEAT_MS?.trim()
+    ? Number(process.env.T3_SNOOZE_HEARTBEAT_MS)
+    : 30_000,
+  reconnectBaseMs = 1000,
+  reconnectMaxMs = 30_000,
+  echoWindowMs = 1500,
   errorBackoffMs = 60_000,
   logger = console,
   ...options
 } = {}) {
-  const safeIntervalMs = Number.isFinite(intervalMs) && intervalMs >= 1000 ? intervalMs : 5000;
+  const safeHeartbeatMs = Number.isFinite(heartbeatMs) && heartbeatMs >= 50 ? heartbeatMs : 30_000;
+  const safeReconnectBaseMs =
+    Number.isFinite(reconnectBaseMs) && reconnectBaseMs >= 20 ? reconnectBaseMs : 1000;
+  const safeReconnectMaxMs =
+    Number.isFinite(reconnectMaxMs) && reconnectMaxMs >= safeReconnectBaseMs
+      ? reconnectMaxMs
+      : 30_000;
+  const safeEchoWindowMs = Number.isFinite(echoWindowMs) && echoWindowMs >= 50 ? echoWindowMs : 1500;
   const keeper = createSnoozeKeeper(options);
+
   let stopped = false;
-  let timer = null;
-  let inFlight = null;
+  let reconnectTimer = null;
+  let reconnectDelayMs = safeReconnectBaseMs;
+  let activeSocket = null;
+  let activeSubId = null;
+  let activeLoop = null;
   let lastError = null;
-  // threadId -> { untilMs, lastMessage } to avoid hammering/spamming on transiently unsnoozable threads.
+  let hasConnectedOnce = false;
+
+  // threadId -> { untilMs, lastMessage } across reconnects so persistently failing threads don't spam.
   const threadBackoff = new Map();
 
-  const scheduleNext = () => {
-    if (stopped) return;
-    timer = setTimeout(tick, safeIntervalMs);
-    timer.unref?.();
-  };
-
-  const tick = async () => {
-    if (stopped) return;
-    const nowMs = Date.now();
-    const skipThreadIds = new Set();
-    for (const [id, state] of threadBackoff.entries()) {
-      if (state.untilMs > nowMs) skipThreadIds.add(id);
-      else threadBackoff.delete(id);
+  function logErrorOnce(msg) {
+    if (msg !== lastError) {
+      logger.error(`[t3-snooze-keeper] ${msg}`);
+      lastError = msg;
     }
+  }
 
-    inFlight = (async () => {
+  function scheduleReconnect() {
+    if (stopped) return;
+    const jitter = reconnectDelayMs * (0.85 + Math.random() * 0.3);
+    const delay = Math.min(safeReconnectMaxMs, Math.max(20, Math.round(jitter)));
+    reconnectDelayMs = Math.min(safeReconnectMaxMs, reconnectDelayMs * 2);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void connectAndStream();
+    }, delay);
+    reconnectTimer.unref?.();
+  }
+
+  async function connectAndStream() {
+    if (stopped) return;
+    const loop = (async () => {
+      let conn;
       try {
-        const result = await keeper.reconcileOnce({ nowMs, skipThreadIds });
-        if (lastError !== null) {
-          logger.error(`[t3-snooze-keeper] recovered (checked=${result.checked})`);
-          lastError = null;
+        conn = await keeper.connectRpcSocket();
+      } catch (err) {
+        logErrorOnce(`connect error: ${err?.message ?? String(err)}`);
+        scheduleReconnect();
+        return;
+      }
+
+      if (stopped) {
+        try { conn.socket.close(); } catch {}
+        return;
+      }
+
+      const { socket, session } = conn;
+      const subId = 'sub-0';
+      activeSocket = socket;
+      activeSubId = subId;
+
+      let reqSeq = 1;
+      let awaitingPong = false;
+      let snapshotReceived = false;
+      const pendingRpcs = new Map();
+      const inFlightThreads = new Set();
+      const sawSnoozeEchoDuringFlight = new Set();
+      const awaitingSnoozeEcho = new Map(); // threadId -> timeout handle
+      const deferredCandidate = new Map(); // threadId -> latest thread object
+      const activeDispatches = new Set();
+
+      const clearEchoTimer = threadId => {
+        const t = awaitingSnoozeEcho.get(threadId);
+        if (t) {
+          clearTimeout(t);
+          awaitingSnoozeEcho.delete(threadId);
         }
-        for (const s of result.snoozed) {
-          threadBackoff.delete(s.threadId);
-          logger.error(`[t3-snooze-keeper] snoozed ${s.kind} ${s.threadId} (${s.title})`);
+      };
+
+      const failAllPending = reason => {
+        for (const [id, entry] of pendingRpcs.entries()) {
+          clearTimeout(entry.timer);
+          pendingRpcs.delete(id);
+          entry.reject(new Error(reason));
         }
-        for (const e of result.errors) {
-          const prev = threadBackoff.get(e.threadId);
-          threadBackoff.set(e.threadId, { untilMs: nowMs + errorBackoffMs, lastMessage: e.error });
-          if (prev?.lastMessage !== e.error) {
-            logger.error(`[t3-snooze-keeper] failed to snooze ${e.threadId}: ${e.error}`);
+      };
+
+      const sendRpc = (tag, payload) => {
+        if (socket.readyState !== WebSocket.OPEN) {
+          return Promise.reject(new Error(`T3 RPC socket not open (${tag})`));
+        }
+        const id = `cmd-${reqSeq++}`;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pendingRpcs.delete(id);
+            reject(new Error(`T3 RPC timed out (${tag})`));
+          }, keeper.timeoutMs);
+          timer.unref?.();
+          pendingRpcs.set(id, { resolve, reject, timer, tag });
+          try {
+            socket.send(JSON.stringify({ _tag: 'Request', id, tag, payload, headers: [] }) + '\n');
+          } catch (err) {
+            clearTimeout(timer);
+            pendingRpcs.delete(id);
+            reject(err);
+          }
+        });
+      };
+
+      const evaluateThreads = threads => {
+        if (stopped || socket.readyState !== WebSocket.OPEN) return;
+        const targets = selectThreadsToSnooze(threads, { snoozedUntil: keeper.snoozedUntil });
+        if (targets.length === 0) return;
+
+        const byId = new Map();
+        for (const t of threads) {
+          if (t && typeof t.id === 'string') byId.set(t.id, t);
+        }
+
+        const nowMs = Date.now();
+        for (const target of targets) {
+          const { threadId } = target;
+          const backoff = threadBackoff.get(threadId);
+          if (backoff) {
+            if (backoff.untilMs > nowMs) continue;
+            threadBackoff.delete(threadId);
+          }
+          if (inFlightThreads.has(threadId) || awaitingSnoozeEcho.has(threadId)) {
+            deferredCandidate.set(threadId, byId.get(threadId));
+            continue;
+          }
+
+          inFlightThreads.add(threadId);
+          sawSnoozeEchoDuringFlight.delete(threadId);
+          deferredCandidate.delete(threadId);
+
+          const work = (async () => {
+            try {
+              await sendRpc('orchestration.dispatchCommand', {
+                type: 'thread.snooze',
+                commandId: randomUUID(),
+                threadId,
+                snoozedUntil: target.snoozedUntil,
+              });
+              threadBackoff.delete(threadId);
+              logger.error(`[t3-snooze-keeper] snoozed ${target.kind} ${threadId} (${target.title})`);
+              await keeper.recordAudit(target, Date.now());
+
+              const echoAlreadySeen = sawSnoozeEchoDuringFlight.delete(threadId);
+              inFlightThreads.delete(threadId);
+
+              if (echoAlreadySeen) {
+                const pending = deferredCandidate.get(threadId);
+                deferredCandidate.delete(threadId);
+                if (pending) evaluateThreads([pending]);
+              } else if (!stopped && socket.readyState === WebSocket.OPEN) {
+                const timer = setTimeout(() => {
+                  awaitingSnoozeEcho.delete(threadId);
+                  const pending = deferredCandidate.get(threadId);
+                  deferredCandidate.delete(threadId);
+                  if (pending) evaluateThreads([pending]);
+                }, safeEchoWindowMs);
+                timer.unref?.();
+                awaitingSnoozeEcho.set(threadId, timer);
+              }
+            } catch (err) {
+              inFlightThreads.delete(threadId);
+              sawSnoozeEchoDuringFlight.delete(threadId);
+              deferredCandidate.delete(threadId);
+              const msg = err?.message ?? String(err);
+              const prev = threadBackoff.get(threadId);
+              threadBackoff.set(threadId, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
+              if (prev?.lastMessage !== msg) {
+                logger.error(`[t3-snooze-keeper] failed to snooze ${threadId}: ${msg}`);
+              }
+              if (AUTH_ERROR_RE.test(msg)) {
+                keeper.invalidateVerification();
+                try { socket.close(); } catch {}
+              }
+            }
+          })();
+
+          activeDispatches.add(work);
+          void work.finally(() => activeDispatches.delete(work));
+        }
+      };
+
+      const markStreamHealthy = checked => {
+        if (!snapshotReceived) {
+          snapshotReceived = true;
+          reconnectDelayMs = safeReconnectBaseMs;
+          if (lastError !== null) {
+            logger.error(`[t3-snooze-keeper] recovered shell stream (checked=${checked})`);
+            lastError = null;
+          } else if (!hasConnectedOnce) {
+            hasConnectedOnce = true;
+            logger.error(`[t3-snooze-keeper] subscribed to shell stream (checked=${checked})`);
           }
         }
-      } catch (err) {
-        const msg = err?.message ?? String(err);
-        if (msg !== lastError) {
-          logger.error(`[t3-snooze-keeper] reconcile error: ${msg}`);
-          lastError = msg;
+      };
+
+      const handleStreamItem = item => {
+        if (!item || typeof item !== 'object') return;
+        if (item.kind === 'snapshot') {
+          const threads = Array.isArray(item.snapshot?.threads) ? item.snapshot.threads : [];
+          markStreamHealthy(threads.length);
+          evaluateThreads(threads);
+          return;
         }
-      } finally {
-        inFlight = null;
-        scheduleNext();
+        if (item.kind === 'thread.updated') {
+          markStreamHealthy(1);
+          const thread = item.thread;
+          if (!thread || typeof thread.id !== 'string') return;
+          if (item.location !== 'active') {
+            clearEchoTimer(thread.id);
+            deferredCandidate.delete(thread.id);
+            threadBackoff.delete(thread.id);
+            return;
+          }
+          if (thread.snoozedUntil != null) {
+            clearEchoTimer(thread.id);
+            deferredCandidate.delete(thread.id);
+            if (inFlightThreads.has(thread.id)) {
+              sawSnoozeEchoDuringFlight.add(thread.id);
+            }
+            return;
+          }
+          evaluateThreads([thread]);
+          return;
+        }
+        if (item.kind === 'thread.removed' && typeof item.threadId === 'string') {
+          clearEchoTimer(item.threadId);
+          deferredCandidate.delete(item.threadId);
+          threadBackoff.delete(item.threadId);
+        }
+      };
+
+      const closePromise = new Promise(resolve => {
+        let done = false;
+        const finish = reason => {
+          if (done) return;
+          done = true;
+          resolve(reason);
+        };
+
+        const heartbeat = setInterval(async () => {
+          if (stopped || socket.readyState !== WebSocket.OPEN) return;
+          // If the session file was rotated on disk, reconnect smoothly to pick up the fresh token.
+          try {
+            const info = await stat(keeper.sessionFile);
+            if (info.mtimeMs !== session.mtimeMs) {
+              keeper.invalidateVerification();
+              socket.close();
+              return;
+            }
+          } catch {}
+          if (awaitingPong) {
+            logErrorOnce('shell stream heartbeat timed out; reconnecting');
+            try { socket.close(); } catch {}
+            return;
+          }
+          awaitingPong = true;
+          try {
+            socket.send(JSON.stringify({ _tag: 'Ping' }) + '\n');
+          } catch {
+            try { socket.close(); } catch {}
+          }
+        }, safeHeartbeatMs);
+        heartbeat.unref?.();
+
+        const onMessage = event => {
+          awaitingPong = false;
+          try {
+            for (const line of String(event.data).trim().split('\n')) {
+              if (!line) continue;
+              const frame = JSON.parse(line);
+              if (frame._tag === 'Pong') continue;
+              if (frame._tag === 'Defect') {
+                logErrorOnce(`shell stream protocol defect${formatExitCause(frame)}`);
+                try { socket.close(); } catch {}
+                return;
+              }
+              if (frame._tag === 'Chunk' && String(frame.requestId) === subId) {
+                if (socket.readyState === WebSocket.OPEN) {
+                  socket.send(JSON.stringify({ _tag: 'Ack', requestId: frame.requestId }) + '\n');
+                }
+                if (Array.isArray(frame.values)) {
+                  for (const item of frame.values) handleStreamItem(item);
+                }
+                continue;
+              }
+              if (frame._tag === 'Exit') {
+                const reqId = String(frame.requestId);
+                if (reqId === subId) {
+                  if (!stopped) {
+                    logErrorOnce(`shell stream ended${formatExitCause(frame.exit)}`);
+                    try { socket.close(); } catch {}
+                  }
+                  return;
+                }
+                const entry = pendingRpcs.get(reqId);
+                if (entry) {
+                  clearTimeout(entry.timer);
+                  pendingRpcs.delete(reqId);
+                  if (frame.exit?._tag === 'Success') {
+                    entry.resolve(frame.exit.value);
+                  } else {
+                    entry.reject(
+                      new Error(`T3 RPC rejected ${entry.tag}${formatExitCause(frame.exit)}`),
+                    );
+                  }
+                }
+              }
+            }
+          } catch (err) {
+            logErrorOnce(`shell stream parse error: ${err?.message ?? String(err)}`);
+            try { socket.close(); } catch {}
+          }
+        };
+
+        const cleanupAndFinish = reason => {
+          clearInterval(heartbeat);
+          socket.removeEventListener('message', onMessage);
+          socket.removeEventListener('error', onError);
+          socket.removeEventListener('close', onClose);
+          for (const t of awaitingSnoozeEcho.values()) clearTimeout(t);
+          awaitingSnoozeEcho.clear();
+          deferredCandidate.clear();
+          failAllPending(reason);
+          finish(reason);
+        };
+
+        const onError = () => cleanupAndFinish('T3 WebSocket error');
+        const onClose = () => cleanupAndFinish('T3 WebSocket closed');
+
+        socket.addEventListener('message', onMessage);
+        socket.addEventListener('error', onError);
+        socket.addEventListener('close', onClose);
+
+        try {
+          socket.send(
+            JSON.stringify({
+              _tag: 'Request',
+              id: subId,
+              tag: 'orchestration.subscribeShell',
+              payload: {
+                omitIdleSubagents: true,
+                omitOlderSettled: true,
+              },
+              headers: [],
+            }) + '\n',
+          );
+        } catch (err) {
+          cleanupAndFinish(`subscribeShell send failed: ${err?.message ?? String(err)}`);
+        }
+      });
+
+      const reason = await closePromise;
+      await Promise.allSettled([...activeDispatches]);
+      if (activeSocket === socket) {
+        activeSocket = null;
+        activeSubId = null;
+      }
+      if (!stopped) {
+        logErrorOnce(`shell stream disconnected (${reason}); reconnecting`);
+        scheduleReconnect();
       }
     })();
-    await inFlight;
-  };
 
-  void tick();
+    activeLoop = loop;
+    await loop;
+    if (activeLoop === loop) activeLoop = null;
+  }
+
+  void connectAndStream();
 
   return {
     async stop() {
       stopped = true;
-      if (timer) clearTimeout(timer);
-      timer = null;
-      if (inFlight) await inFlight.catch(() => {});
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (activeSocket) {
+        try {
+          if (activeSocket.readyState === WebSocket.OPEN && activeSubId) {
+            activeSocket.send(JSON.stringify({ _tag: 'Interrupt', requestId: activeSubId }) + '\n');
+          }
+          activeSocket.close();
+        } catch {}
+      }
+      if (activeLoop) {
+        await activeLoop.catch(() => {});
+      }
     },
   };
 }

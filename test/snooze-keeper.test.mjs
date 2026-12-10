@@ -10,6 +10,7 @@ import {
   createSnoozeKeeper,
   hasExactOperateScopes,
   selectThreadsToSnooze,
+  startSnoozeKeeper,
   validateLoopbackOrigin,
 } from '../src/snooze-keeper.mjs';
 
@@ -34,7 +35,16 @@ function makeThread(overrides = {}) {
   };
 }
 
-test('selectThreadsToSnooze targets unsnoozed untouched agent subs and sidequests only, preserving finite reminders and user-authored replies', () => {
+async function waitFor(predicate, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(r => setTimeout(r, 15));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+test('selectThreadsToSnooze targets unsnoozed untouched agent sub-coordinators only and leaves sidequests, finite reminders, and user-replied threads alone', () => {
   const threads = [
     makeThread({ id: 'sub-glyph', title: '↳ supertest: Worker' }),
     makeThread({ id: 'sub-prefix', title: 'sub:init/repo build slice' }),
@@ -47,9 +57,9 @@ test('selectThreadsToSnooze targets unsnoozed untouched agent subs and sidequest
     makeThread({ id: 'sub-pinned', title: '↳ pinned', pinnedAt: '2026-12-10T09:30:00.000Z' }),
     makeThread({ id: 'sub-approval', title: '↳ needs approval', pendingRuntimeRequest: { id: 'req-1' } }),
     makeThread({ id: 'sub-user-created', title: '↳ manual', createdBy: 'user' }),
-    makeThread({ id: 'sq-auto', title: '◇ Antigravity reviewer: tree search' }),
+    // Side quests stay Active (never auto-snoozed).
+    makeThread({ id: 'sq-auto', title: '◇ Antigravity reviewer: Linux' }),
     makeThread({ id: 'sq-prefix', title: 'sidequest:probe investigate' }),
-    makeThread({ id: 'sq-user-replied', title: '◇ Interactive sidequest', latestUserAuthoredMessageAt: '2026-12-10T09:55:00.000Z' }),
     makeThread({ id: 'main-coord', title: '◆ Build servers: one governor' }),
     makeThread({ id: 'incident-coord', title: '⚠ Outage' }),
     makeThread({ id: 'thread:delegated-task:abc', title: '↳ nested delegate' }),
@@ -62,24 +72,11 @@ test('selectThreadsToSnooze targets unsnoozed untouched agent subs and sidequest
     [
       ['sub-glyph', 'sub'],
       ['sub-prefix', 'sub'],
-      ['sq-auto', 'sidequest'],
-      ['sq-prefix', 'sidequest'],
     ],
   );
   for (const item of selected) {
     assert.equal(item.snoozedUntil, INDEFINITE_SNOOZE_UNTIL);
   }
-});
-
-test('selectThreadsToSnooze respects snoozeSidequests=false', () => {
-  const selected = selectThreadsToSnooze(
-    [
-      makeThread({ id: 'sub-1', title: '↳ sub' }),
-      makeThread({ id: 'sq-1', title: '◇ sidequest' }),
-    ],
-    { snoozeSidequests: false },
-  );
-  assert.deepEqual(selected.map(t => t.threadId), ['sub-1']);
 });
 
 test('validateLoopbackOrigin rejects non-loopback hosts and hasExactOperateScopes enforces least privilege', () => {
@@ -98,13 +95,13 @@ test('validateLoopbackOrigin rejects non-loopback hosts and hasExactOperateScope
   );
 });
 
-test('createSnoozeKeeper dispatches thread.snooze RPC, surfaces rejection cause, handles closed socket without stalling, and rejects bad session scopes/permissions', async t => {
+test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, surfaces errors, handles closed socket, and enforces session security', async t => {
   const root = await mkdtemp(join(tmpdir(), 't3-snooze-'));
   const dispatched = [];
   let wsConnections = 0;
   let shellThreads = [
     makeThread({ id: 'mcp:launch:sub-1', title: '↳ supertest@orchestra: Worker pool' }),
-    makeThread({ id: 'mcp:launch:sq-1', title: '◇ Drop -next' }),
+    makeThread({ id: 'mcp:launch:sq-1', title: '◇ Antigravity reviewer: Linux' }),
     makeThread({ id: 'main-1', title: '◆ Build servers' }),
   ];
   let serverScopes = ['orchestration:read', 'orchestration:operate'];
@@ -183,10 +180,10 @@ test('createSnoozeKeeper dispatches thread.snooze RPC, surfaces rejection cause,
 
   const keeper = createSnoozeKeeper({ baseDir: root, sessionFile, logFile, timeoutMs: 2000 });
 
-  // First tick snoozes the 2 matching threads and writes 2 JSONL audit lines.
+  // First tick snoozes only the sub-coordinator (never the ◇ side quest) and writes 1 audit line.
   const r1 = await keeper.reconcileOnce({ nowMs: NOW });
   assert.equal(r1.checked, 3);
-  assert.deepEqual(r1.snoozed.map(s => s.threadId), ['mcp:launch:sub-1', 'mcp:launch:sq-1']);
+  assert.deepEqual(r1.snoozed.map(s => s.threadId), ['mcp:launch:sub-1']);
   assert.equal(r1.errors.length, 0);
   assert.equal(wsConnections, 1);
   assert.equal(dispatched[0].tag, 'orchestration.dispatchCommand');
@@ -194,7 +191,7 @@ test('createSnoozeKeeper dispatches thread.snooze RPC, surfaces rejection cause,
   assert.equal(dispatched[0].payload.snoozedUntil, INDEFINITE_SNOOZE_UNTIL);
 
   const lines = (await readFile(logFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
-  assert.equal(lines.length, 2);
+  assert.equal(lines.length, 1);
 
   // Second tick sees everything already snoozed and opens zero WebSockets.
   const r2 = await keeper.reconcileOnce({ nowMs: NOW + 5000 });
@@ -231,4 +228,187 @@ test('createSnoozeKeeper dispatches thread.snooze RPC, surfaces rejection cause,
   serverScopes = ['orchestration:read', 'orchestration:operate', 'terminal:operate'];
   const freshKeeper = createSnoozeKeeper({ baseDir: root, sessionFile, logFile });
   await assert.rejects(() => freshKeeper.reconcileOnce({ nowMs: NOW + 25_000 }), /orchestration:operate/);
+});
+
+test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread.updated without polling, handles reconnect and heartbeat', async t => {
+  const root = await mkdtemp(join(tmpdir(), 't3-snooze-stream-'));
+  let httpShellCalls = 0;
+  let wsConnections = 0;
+  let activeServerSocket = null;
+  let subRequestId = null;
+  let ackCount = 0;
+  let pingCount = 0;
+  let respondToPing = true;
+  let interruptReceived = false;
+  const snoozeCommands = [];
+
+  let snapshotThreads = [
+    makeThread({ id: 'mcp:launch:sub-initial', title: '↳ repo: Initial sub' }),
+    makeThread({ id: 'mcp:launch:sq-keep', title: '◇ Side quest stays active' }),
+  ];
+
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/auth/session') {
+      res.end(JSON.stringify({ authenticated: true, scopes: ['orchestration:read', 'orchestration:operate'] }));
+    } else if (req.url === '/api/auth/websocket-ticket/rpc') {
+      res.end(JSON.stringify({ ticket: 'stream-ticket' }));
+    } else if (req.url.startsWith('/api/orchestration/shell')) {
+      httpShellCalls += 1;
+      res.end(JSON.stringify({ threads: snapshotThreads }));
+    } else {
+      res.writeHead(404);
+      res.end('{}');
+    }
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, s => wss.emit('connection', s));
+  });
+
+  wss.on('connection', socket => {
+    wsConnections += 1;
+    activeServerSocket = socket;
+    socket.on('message', raw => {
+      for (const line of String(raw).trim().split('\n')) {
+        if (!line) continue;
+        const frame = JSON.parse(line);
+        if (frame._tag === 'Ping') {
+          pingCount += 1;
+          if (respondToPing) socket.send(JSON.stringify({ _tag: 'Pong' }) + '\n');
+          continue;
+        }
+        if (frame._tag === 'Ack') {
+          ackCount += 1;
+          continue;
+        }
+        if (frame._tag === 'Interrupt') {
+          interruptReceived = true;
+          continue;
+        }
+        if (frame._tag === 'Request' && frame.tag === 'orchestration.subscribeShell') {
+          subRequestId = frame.id;
+          socket.send(
+            JSON.stringify({
+              _tag: 'Chunk',
+              requestId: frame.id,
+              values: [
+                {
+                  kind: 'snapshot',
+                  snapshot: { snapshotSequence: 100, projects: [], threads: snapshotThreads, archivedThreads: [] },
+                },
+              ],
+            }) + '\n',
+          );
+          continue;
+        }
+        if (frame._tag === 'Request' && frame.tag === 'orchestration.dispatchCommand') {
+          snoozeCommands.push(frame.payload);
+          const match = snapshotThreads.find(th => th.id === frame.payload.threadId);
+          if (match) match.snoozedUntil = frame.payload.snoozedUntil;
+          socket.send(
+            JSON.stringify({
+              _tag: 'Exit',
+              requestId: frame.id,
+              exit: { _tag: 'Success', value: { sequence: 101 } },
+            }) + '\n',
+          );
+          // Echo the snoozed thread update back on the stream, just like T3's ShellStream.
+          if (subRequestId && match) {
+            socket.send(
+              JSON.stringify({
+                _tag: 'Chunk',
+                requestId: subRequestId,
+                values: [{ kind: 'thread.updated', sequence: 101, location: 'active', thread: { ...match } }],
+              }) + '\n',
+            );
+          }
+        }
+      }
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  await mkdir(join(root, 'userdata'));
+  await writeFile(join(root, 'userdata/server-runtime.json'), JSON.stringify({ origin }));
+  const sessionFile = join(root, 'snooze-session.json');
+  const logFile = join(root, 'snooze-keeper.jsonl');
+  await writeFile(
+    sessionFile,
+    JSON.stringify({
+      token: 'snooze-token',
+      scopes: ['orchestration:read', 'orchestration:operate'],
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    }),
+    { mode: 0o600 },
+  );
+
+  const logs = [];
+  const handle = startSnoozeKeeper({
+    baseDir: root,
+    sessionFile,
+    logFile,
+    heartbeatMs: 100,
+    reconnectBaseMs: 40,
+    reconnectMaxMs: 120,
+    echoWindowMs: 150,
+    timeoutMs: 2000,
+    logger: { error: msg => logs.push(msg) },
+  });
+
+  t.after(async () => {
+    await handle.stop();
+    for (const c of wss.clients) c.terminate();
+    wss.close();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // 1. Initial snapshot snoozes only sub-initial, never sq-keep, with zero HTTP shell polling.
+  await waitFor(() => snoozeCommands.length === 1 && ackCount >= 2);
+  assert.equal(httpShellCalls, 0);
+  assert.equal(snoozeCommands[0].threadId, 'mcp:launch:sub-initial');
+
+  // 2. Simulate t3_thread_send clearing snoozedUntil to null on the live stream -> immediate re-snooze on same WS!
+  snapshotThreads[0].snoozedUntil = null;
+  activeServerSocket.send(
+    JSON.stringify({
+      _tag: 'Chunk',
+      requestId: subRequestId,
+      values: [
+        {
+          kind: 'thread.updated',
+          sequence: 105,
+          location: 'active',
+          thread: { ...snapshotThreads[0] },
+        },
+      ],
+    }) + '\n',
+  );
+  await waitFor(() => snoozeCommands.length === 2);
+  assert.equal(wsConnections, 1);
+  assert.equal(snoozeCommands[1].threadId, 'mcp:launch:sub-initial');
+
+  // 3. Heartbeat Ping/Pong keeps the live connection healthy.
+  await waitFor(() => pingCount >= 1);
+  assert.equal(wsConnections, 1);
+
+  // 4. Server drops connection while a new unsnoozed sub appears -> reconnects and snoozes from fresh snapshot!
+  snapshotThreads.push(makeThread({ id: 'mcp:launch:sub-after-drop', title: 'sub:init/repo2 slice' }));
+  activeServerSocket.close();
+  await waitFor(() => wsConnections >= 2 && snoozeCommands.length === 3);
+  assert.equal(snoozeCommands[2].threadId, 'mcp:launch:sub-after-drop');
+
+  // 5. Dead/unresponsive socket (no Pong) triggers heartbeat timeout reconnect.
+  const connBeforeDead = wsConnections;
+  respondToPing = false;
+  await waitFor(() => wsConnections > connBeforeDead, 2500);
+  respondToPing = true;
+
+  // 6. Clean stop sends Interrupt and closes socket.
+  await handle.stop();
+  assert.equal(interruptReceived, true);
+  assert.equal(httpShellCalls, 0);
 });
