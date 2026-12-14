@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   INDEFINITE_SNOOZE_UNTIL,
+  coordOwnedKeys,
   createSnoozeKeeper,
   hasExactOperateScopes,
   parseCoordStatusKeys,
@@ -141,6 +142,37 @@ test('parseCoordStatusKeys reads the keys a thread owns from coord status output
   ].join('\n');
   assert.deepEqual([...parseCoordStatusKeys(out)], ['sidequest:workflow-fixes-1214', 'sub:init/verity']);
   assert.deepEqual([...parseCoordStatusKeys('thread: x\nkeys: none\nbypass: off\n')], []);
+  // A key registered with a space is read whole, so it can't vouch for a title naming its first word.
+  const spaced = 'thread: x\nkeys:\n  main:build tools coord-ini-0a1b main: build tools\nbypass: off\n';
+  assert.deepEqual([...parseCoordStatusKeys(spaced)], ['main:build tools']);
+  // A registry error is a failed lookup, never "owns nothing".
+  assert.throws(() => parseCoordStatusKeys('thread: x\nkeys: dolt: connection refused\n'), /connection refused/);
+  assert.throws(() => parseCoordStatusKeys('registry: T3CODE_THREAD_ID is not set\n'), /T3CODE_THREAD_ID/);
+});
+
+test('coordOwnedKeys runs coord status as the thread and fails on errors and hangs', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-coord-stub-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stub = join(dir, 'coord');
+  await writeFile(
+    stub,
+    [
+      '#!/bin/sh',
+      'case "$T3CODE_THREAD_ID" in',
+      '  owner) printf "thread: owner\\nkeys:\\n  sub:init/verity coord-ini-1 sub: init/verity\\nbypass: off\\n" ;;',
+      '  down) printf "thread: down\\nkeys: dolt unavailable\\n" ;;',
+      "  hang) trap '' TERM; sleep 30 ;;",
+      '  *) printf "thread: x\\nkeys: none\\n" ;;',
+      'esac',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  assert.deepEqual([...(await coordOwnedKeys('owner', { coordBin: stub }))], ['sub:init/verity']);
+  assert.deepEqual([...(await coordOwnedKeys('someone', { coordBin: stub }))], []);
+  await assert.rejects(() => coordOwnedKeys('down', { coordBin: stub }), /dolt unavailable/);
+  const t0 = Date.now();
+  await assert.rejects(() => coordOwnedKeys('hang', { coordBin: stub, timeoutMs: 200 }));
+  assert.ok(Date.now() - t0 < 5000, 'a lookup that ignores SIGTERM is still killed at the timeout');
 });
 
 test('validateLoopbackOrigin rejects non-loopback hosts and hasExactOperateScopes enforces least privilege', () => {
