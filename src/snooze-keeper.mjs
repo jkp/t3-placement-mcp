@@ -12,6 +12,7 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const REQUIRED_SCOPES = new Set(['orchestration:read', 'orchestration:operate']);
 const SUB_TITLE_RE = /^(?:↳(?:\s|$)|sub:)/i;
 const AUTH_ERROR_RE = /unauth|forbidden|invalid session|expired|401|403/i;
+const SHELL_PATH = '/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true';
 
 export function validateLoopbackOrigin(rawOrigin) {
   const origin = new URL(rawOrigin);
@@ -235,6 +236,12 @@ function renameCommand(target) {
   };
 }
 
+async function renameTargetIsCurrent(request, target) {
+  const fresh = await request(SHELL_PATH);
+  const current = (fresh.threads ?? []).find(th => th?.id === target.threadId);
+  return selectThreadsToRename([current])[0]?.from === target.from;
+}
+
 async function rpc(socket, id, tag, payload = {}, timeoutMs = 15000) {
   if (socket.readyState !== WebSocket.OPEN) {
     throw new Error(`T3 RPC socket not open (${tag})`);
@@ -402,7 +409,7 @@ export function createSnoozeKeeper({
     wsUrl.searchParams.set('orchestrationProtocol', '2');
     wsUrl.searchParams.set('wsTicket', ticket.ticket);
     const socket = await openWebSocket(wsUrl, timeoutMs);
-    return { socket, origin, session };
+    return { socket, origin, session, request };
   }
 
   function invalidateVerification() {
@@ -418,9 +425,7 @@ export function createSnoozeKeeper({
 
   async function reconcileOnce({ nowMs = Date.now(), skipThreadIds = null } = {}) {
     const { origin, request } = await prepareConnection();
-    const shell = await request(
-      '/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true',
-    );
+    const shell = await request(SHELL_PATH);
     const allTargets = selectThreadsToSnooze(shell.threads, { snoozedUntil });
     const targets = skipThreadIds
       ? allTargets.filter(t => !skipThreadIds.has(t.threadId))
@@ -470,14 +475,11 @@ export function createSnoozeKeeper({
           snoozed,
         );
       }
-      const shellPath = '/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true';
       for (const target of renames) {
         try {
           if (!(await isCoordLaunch(target))) continue;
           // Re-read just before writing to confirm the thread still qualifies with the same raw title.
-          const fresh = await request(shellPath);
-          const current = (fresh.threads ?? []).find(th => th?.id === target.threadId);
-          if (selectThreadsToRename([current])[0]?.from !== target.from) continue;
+          if (!(await renameTargetIsCurrent(request, target))) continue;
         } catch (err) {
           errors.push({ threadId: target.threadId, error: err?.message ?? String(err) });
           continue;
@@ -574,7 +576,7 @@ export function startSnoozeKeeper({
         return;
       }
 
-      const { socket, session } = conn;
+      const { socket, session, request } = conn;
       const subId = 'sub-0';
       activeSocket = socket;
       activeSubId = subId;
@@ -628,10 +630,8 @@ export function startSnoozeKeeper({
       };
 
       // One rename job per thread at a time: a coord lookup, then the write, or a wait before trying again.
-      // Jobs recheck the latest shell update after looking up ownership. A title change resets provenance
-      // retries, while `renamedFrom` suppresses stale echoes after a successful write.
-      // shortcut: T3's thread.metadata.update has no expected-title check, so a title set between the latest
-      // shell event and this write can be overwritten; upgrade when T3 adds one.
+      // A title change invalidates pending lookups and resets provenance retries, while `renamedFrom`
+      // suppresses stale echoes after a successful write.
       const renames = new Map();
       let closed = false;
       const forgetRename = threadId => {
@@ -658,9 +658,14 @@ export function startSnoozeKeeper({
           waitThenRun(threadId, entry, backoff.untilMs - Date.now());
           return;
         }
+        const { generation } = entry;
+        const observationIsCurrent = () =>
+          !closed && !stopped && socket.readyState === WebSocket.OPEN &&
+          renames.get(threadId) === entry && entry.generation === generation &&
+          selectThreadsToRename([entry.latest])[0]?.from === target.from;
         // Returns the retry delay while the job and connection are still active.
         const failed = msg => {
-          if (closed || stopped || renames.get(threadId) !== entry || socket.readyState !== WebSocket.OPEN) return null;
+          if (!observationIsCurrent()) return 0;
           const prev = threadBackoff.get(backoffKey);
           threadBackoff.set(backoffKey, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
           if (prev?.lastMessage !== msg) logger.error(`[t3-snooze-keeper] failed to rename ${threadId}: ${msg}`);
@@ -677,9 +682,7 @@ export function startSnoozeKeeper({
               next = failed(`coord status: ${err?.message ?? String(err)}`);
               return;
             }
-            if (closed || stopped || renames.get(threadId) !== entry) return;
-            const [current] = selectThreadsToRename([entry.latest]);
-            if (current?.from !== target.from) return;
+            if (!observationIsCurrent()) return;
             if (!owned) {
               // coord claims a launch's key in the background, so the claim can trail the thread. Once the
               // rechecks run out, this title is given up on until it changes.
@@ -689,6 +692,14 @@ export function startSnoozeKeeper({
               return;
             }
             try {
+              const eligible = await renameTargetIsCurrent(request, target);
+              if (!observationIsCurrent()) return;
+              if (!eligible) {
+                // Wait for the stream to catch up before reconsidering this thread.
+                next = null;
+                return;
+              }
+              // shortcut: state can change after this read, until metadata.update supports compare-and-set.
               await sendRpc('orchestration.dispatchCommand', renameCommand(target));
             } catch (err) {
               next = failed(err?.message ?? String(err));
@@ -717,12 +728,14 @@ export function startSnoozeKeeper({
           const entry = renames.get(thread.id);
           if (entry) {
             if (entry.latest.title !== thread.title) {
+              entry.generation += 1;
               entry.misses = 0;
               entry.exhausted = false;
             }
             entry.latest = thread;
-          } else if (candidates.has(thread.id)) renames.set(thread.id, { latest: thread, busy: false, misses: 0 });
-          else continue;
+          } else if (candidates.has(thread.id)) {
+            renames.set(thread.id, { latest: thread, generation: 0, busy: false, misses: 0 });
+          } else continue;
           runRename(thread.id);
         }
       };
@@ -830,7 +843,8 @@ export function startSnoozeKeeper({
       const handleStreamItem = item => {
         if (!item || typeof item !== 'object') return;
         if (item.kind === 'snapshot') {
-          const threads = Array.isArray(item.snapshot?.threads) ? item.snapshot.threads : [];
+          if (item.resolvedRepositoryIdentityRoots !== undefined || !Array.isArray(item.snapshot?.threads)) return;
+          const { threads } = item.snapshot;
           markStreamHealthy(threads.length);
           // Rename backoff outlives a connection; drop entries for threads the fresh snapshot no longer has.
           const present = new Set(threads.map(t => t?.id));
