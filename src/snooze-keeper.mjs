@@ -156,10 +156,18 @@ export function selectThreadsToRename(threads) {
   return targets;
 }
 
+/** coord's bead id for a normalized `kind:key`: `coord-ini-` and the FNV-1a 64 of its UTF-8 bytes, as hex. */
+export function coordKeyId(kindKey) {
+  let h = 0xcbf29ce484222325n;
+  for (const b of new TextEncoder().encode(kindKey)) h = BigInt.asUintN(64, (h ^ BigInt(b)) * 0x100000001b3n);
+  return `coord-ini-${h.toString(16).padStart(16, '0')}`;
+}
+
 /**
- * The `kind:key` entries listed under `keys:` in `coord status` output (`  <kind>:<key> <bead-id> <title>`; a
- * key may contain spaces, so it runs up to the bead id). Throws when coord reports a registry error there
- * (`keys: <error>`), so an outage is a failed lookup, not "owns nothing".
+ * The `kind:key` entries listed under `keys:` in `coord status` output (`  <kind>:<key> <bead-id> <title>`). A
+ * key may contain spaces, so a row's key is the prefix whose own bead id follows it: no other split can match,
+ * which makes the read exact. Throws when coord reports a registry error there (`keys: <error>`), so an outage is
+ * a failed lookup, not "owns nothing".
  */
 export function parseCoordStatusKeys(stdout) {
   const keys = new Set();
@@ -174,9 +182,15 @@ export function parseCoordStatusKeys(stdout) {
     }
     if (line.startsWith('registry:')) throw new Error(`coord status: ${line}`);
     if (!inKeys) continue;
-    const m = /^\s+((?:main|sidequest|incident|sub):.+?) [A-Za-z0-9._]+-ini-[0-9a-f]+(?: |$)/.exec(line);
-    if (!m) break;
-    keys.add(m[1].toLowerCase());
+    if (!/^\s+(?:main|sidequest|incident|sub):/.test(line)) break;
+    const tokens = line.trim().split(' ');
+    const splits = [];
+    for (let i = 1; i < tokens.length; i += 1) {
+      const kindKey = tokens.slice(0, i).join(' ');
+      if (tokens[i] === coordKeyId(kindKey)) splits.push(kindKey);
+    }
+    // A key that itself contains a shorter key's id reads two ways: vouch for neither.
+    if (splits.length === 1) keys.add(splits[0]);
   }
   if (!inKeys) throw new Error('coord status printed no keys line');
   return keys;
@@ -193,9 +207,9 @@ function defaultCoordBin() {
 /**
  * The coord keys `threadId` owns in the shared registry (`coord status` as that thread): the provenance that a
  * raw-key title came from a coord launch. Rejects on any coord failure, and nothing is renamed then.
- * shortcut: coord may answer from its read cache during a registry outage, so a key closed or reassigned on
- * another host in the last cache TTL can still vouch for a rename; acceptable for a title, upgrade if coord
- * grows a no-cache status read.
+ * shortcut: during a registry outage coord may answer from its read cache, even an expired entry, so a key
+ * closed or reassigned on another host since then can still vouch for a rename; acceptable for a title,
+ * upgrade if coord grows a no-cache status read.
  */
 export function coordOwnedKeys(threadId, { coordBin = 'coord', timeoutMs = 10_000 } = {}) {
   const env = { ...process.env, T3CODE_THREAD_ID: threadId };
@@ -613,109 +627,100 @@ export function startSnoozeKeeper({
         });
       };
 
-      // A raw title is renamed once per connection: a stale shell update still carrying it (queued before
-      // the rename's echo) must not write it again over a newer title.
-      // shortcut: T3's thread.metadata.update has no expected-title check, so a title set in the
-      // milliseconds between the shell event and this write can be overwritten; upgrade when T3 adds one.
-      // State is per rename candidate only, and dropped when the thread leaves the shell.
-      const renamedFrom = new Map(); // threadId -> raw title renamed, being renamed, or given up on
-      const latestSeen = new Map(); // candidate threadId -> latest thread object, for rechecks of idle threads
-      const recheckTimers = new Map(); // threadId -> timer
-      const provenanceMisses = new Map(); // threadId -> rechecks spent waiting for coord's claim
+      // One rename job per thread at a time: a coord lookup, then the write, or a wait before trying again.
+      // Updates that arrive meanwhile only refresh `latest`, so attempts never overlap or undo each other, and
+      // the job re-reads `latest` when it ends. `done` is the raw title already renamed (or given up on), so a
+      // stale update still carrying it never starts another write. Entries go when a thread leaves the shell.
+      // shortcut: T3's thread.metadata.update has no expected-title check, so a title set between the latest
+      // shell event and this write can be overwritten; upgrade when T3 adds one.
+      const renames = new Map(); // threadId -> { latest, busy, timer, done, missesFor, misses }
+      let closed = false;
       const forgetRename = threadId => {
-        renamedFrom.delete(threadId);
-        latestSeen.delete(threadId);
-        provenanceMisses.delete(threadId);
-        clearTimeout(recheckTimers.get(threadId));
-        recheckTimers.delete(threadId);
+        clearTimeout(renames.get(threadId)?.timer);
+        renames.delete(threadId);
       };
-      // An idle thread sends no further updates, so a recheck re-evaluates its latest known state.
-      const scheduleRecheck = (threadId, delayMs) => {
-        if (stopped || recheckTimers.has(threadId)) return;
-        const timer = setTimeout(() => {
-          recheckTimers.delete(threadId);
-          const latest = latestSeen.get(threadId);
-          if (latest) evaluateRenames([latest]);
+      const waitThenRun = (threadId, entry, delayMs) => {
+        entry.busy = true;
+        entry.timer = setTimeout(() => {
+          entry.busy = false;
+          entry.timer = null;
+          runRename(threadId);
         }, Math.max(20, delayMs));
-        timer.unref?.();
-        recheckTimers.set(threadId, timer);
+        entry.timer.unref?.();
       };
-      const evaluateRenames = threads => {
-        if (stopped || socket.readyState !== WebSocket.OPEN) return;
-        const nowMs = Date.now();
-        const byId = new Map();
-        for (const thread of threads) {
-          if (!thread || typeof thread.id !== 'string') continue;
-          byId.set(thread.id, thread);
-          // Keep a known candidate current, so a title changed meanwhile is seen before writing.
-          if (latestSeen.has(thread.id)) latestSeen.set(thread.id, thread);
+      const runRename = threadId => {
+        const entry = renames.get(threadId);
+        if (!entry || entry.busy || closed || stopped || socket.readyState !== WebSocket.OPEN) return;
+        const [target] = selectThreadsToRename([entry.latest]);
+        if (!target || entry.done === target.from) return;
+        const backoffKey = `rename:${threadId}`;
+        const backoff = threadBackoff.get(backoffKey);
+        if (backoff && backoff.untilMs > Date.now()) {
+          waitThenRun(threadId, entry, backoff.untilMs - Date.now());
+          return;
         }
-        for (const target of selectThreadsToRename(threads)) {
-          const { threadId } = target;
-          if (renamedFrom.get(threadId) === target.from) continue;
-          latestSeen.set(threadId, byId.get(threadId));
-          const backoffKey = `rename:${threadId}`;
-          const backoff = threadBackoff.get(backoffKey);
-          if (backoff && backoff.untilMs > nowMs) {
-            scheduleRecheck(threadId, backoff.untilMs - nowMs);
-            continue;
-          }
-          renamedFrom.set(threadId, target.from);
-          const failed = msg => {
-            if (renamedFrom.get(threadId) === target.from) renamedFrom.delete(threadId);
-            if (stopped) return;
-            const isTransportDrop =
-              socket.readyState !== WebSocket.OPEN || /WebSocket|socket not open/i.test(msg);
-            if (isTransportDrop) return; // the reconnect snapshot re-evaluates it
-            const prev = threadBackoff.get(backoffKey);
-            threadBackoff.set(backoffKey, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
-            if (prev?.lastMessage !== msg) {
-              logger.error(`[t3-snooze-keeper] failed to rename ${threadId}: ${msg}`);
-            }
-            scheduleRecheck(threadId, errorBackoffMs);
-          };
-          const work = (async () => {
+        // Returns the wait before the next attempt, or null to stop (the connection is gone).
+        const failed = msg => {
+          if (closed || stopped || socket.readyState !== WebSocket.OPEN) return null;
+          const prev = threadBackoff.get(backoffKey);
+          threadBackoff.set(backoffKey, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
+          if (prev?.lastMessage !== msg) logger.error(`[t3-snooze-keeper] failed to rename ${threadId}: ${msg}`);
+          return errorBackoffMs;
+        };
+        entry.busy = true;
+        void (async () => {
+          let next = 0;
+          try {
             let owned;
             try {
               owned = await keeper.isCoordLaunch(target);
             } catch (err) {
-              failed(`coord status: ${err?.message ?? String(err)}`);
+              next = failed(`coord status: ${err?.message ?? String(err)}`);
               return;
             }
+            if (closed) return;
             if (!owned) {
               // coord claims a launch's key in the background, so the claim can trail the thread. Once the
-              // rechecks run out, this title is left alone (kept in renamedFrom) until it changes.
-              const misses = (provenanceMisses.get(threadId) ?? 0) + 1;
-              if (misses <= provenanceRetries) {
-                renamedFrom.delete(threadId);
-                provenanceMisses.set(threadId, misses);
-                scheduleRecheck(threadId, provenanceRetryMs * 2 ** (misses - 1));
-              } else {
-                provenanceMisses.delete(threadId);
-                latestSeen.delete(threadId);
-              }
+              // rechecks run out, this title is given up on until it changes.
+              entry.misses = entry.missesFor === target.from ? entry.misses + 1 : 1;
+              entry.missesFor = target.from;
+              if (entry.misses <= provenanceRetries) next = provenanceRetryMs * 2 ** (entry.misses - 1);
+              else entry.done = target.from;
               return;
             }
-            provenanceMisses.delete(threadId);
-            // Skip if the title changed while coord was asked, so only the write itself can race.
-            if (latestSeen.get(threadId)?.title !== target.from) {
-              renamedFrom.delete(threadId);
-              return;
-            }
+            // The title changed while coord was asked: the job re-runs on the latest one instead.
+            if (entry.latest?.title !== target.from) return;
             try {
               await sendRpc('orchestration.dispatchCommand', renameCommand(target));
             } catch (err) {
-              failed(err?.message ?? String(err));
+              next = failed(err?.message ?? String(err));
               return;
             }
+            entry.done = target.from;
             threadBackoff.delete(backoffKey);
-            latestSeen.delete(threadId);
             logger.error(`[t3-snooze-keeper] renamed ${threadId} (${target.from} -> ${target.title})`);
             await keeper.recordAudit(target, Date.now());
-          })();
-          // Not in activeDispatches: a slow coord lookup must not hold up a reconnect or shutdown. A rename
-          // that outlives its connection fails as a transport drop and the next snapshot re-evaluates it.
-          void work;
+          } finally {
+            entry.busy = false;
+            if (next !== null && !closed && !stopped && renames.get(threadId) === entry) {
+              if (next > 0) waitThenRun(threadId, entry, next);
+              else runRename(threadId);
+            }
+          }
+        })();
+        // Not in activeDispatches: a slow coord lookup must not hold up a reconnect or shutdown. A job that
+        // outlives its connection stops at `closed`, and the next snapshot starts it again.
+      };
+      const evaluateRenames = threads => {
+        if (stopped || closed) return;
+        const candidates = new Set(selectThreadsToRename(threads).map(t => t.threadId));
+        for (const thread of threads) {
+          if (!thread || typeof thread.id !== 'string') continue;
+          const entry = renames.get(thread.id);
+          if (entry) entry.latest = thread;
+          else if (candidates.has(thread.id)) renames.set(thread.id, { latest: thread, busy: false, misses: 0 });
+          else continue;
+          runRename(thread.id);
         }
       };
 
@@ -962,8 +967,9 @@ export function startSnoozeKeeper({
           socket.removeEventListener('close', onClose);
           for (const t of awaitingSnoozeEcho.values()) clearTimeout(t);
           awaitingSnoozeEcho.clear();
-          for (const t of recheckTimers.values()) clearTimeout(t);
-          recheckTimers.clear();
+          closed = true;
+          for (const entry of renames.values()) clearTimeout(entry.timer);
+          renames.clear();
           deferredCandidate.clear();
           failAllPending(reason);
           finish(reason);
