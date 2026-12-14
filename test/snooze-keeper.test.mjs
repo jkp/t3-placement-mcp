@@ -521,7 +521,7 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     reconnectBaseMs: 40,
     reconnectMaxMs: 120,
     echoWindowMs: 150,
-    errorBackoffMs: 150,
+    errorBackoffMs: 500,
     provenanceRetries,
     provenanceRetryMs: 40,
     ownedKeys: async id => {
@@ -569,14 +569,16 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   // carrying the raw title is delivered after the rename's echo.
   const rawSq = makeThread({ id: 'mcp:launch:sq-raw', title: 'sidequest:probe look into it' });
   snapshotThreads.push(rawSq);
-  const sendUpdate = (thread, location = 'active') =>
+  const sendStreamItem = item =>
     activeServerSocket.send(
       JSON.stringify({
         _tag: 'Chunk',
         requestId: subRequestId,
-        values: [{ kind: 'thread.updated', sequence: 106, location, thread }],
+        values: [item],
       }) + '\n',
     );
+  const sendUpdate = (thread, location = 'active') =>
+    sendStreamItem({ kind: 'thread.updated', sequence: 106, location, thread });
   sendUpdate({ ...rawSq });
   await waitFor(() => renameCommands.length === 1 && rawSq.title === '◇ look into it');
   sendUpdate({ ...rawSq, title: 'sidequest:probe look into it' });
@@ -632,6 +634,56 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   });
   renameCommands.length = 0;
 
+  await t.test('skips a rename when the authoritative shell has archived the thread before the stream reports it', async () => {
+    const thread = makeThread({ id: 'mcp:launch:sq-buffered', title: 'sidequest:buffered check the queue' });
+    const lookup = Promise.withResolvers();
+    snapshotThreads.push(thread);
+    pendingLookups.set(thread.id, lookup.promise);
+    sendUpdate(thread);
+    await waitFor(() => lookups.has(thread.id));
+
+    snapshotThreads = snapshotThreads.filter(th => th.id !== thread.id);
+    const beforeRead = httpShellCalls;
+    lookup.resolve(new Set(['sidequest:buffered']));
+    const renamed = () => renameCommands.some(c => c.threadId === thread.id);
+    await waitFor(() => httpShellCalls > beforeRead || renamed());
+    const beforePing = pingCount;
+    await waitFor(() => pingCount > beforePing);
+    assert.equal(renamed(), false);
+    sendStreamItem({ kind: 'thread.removed', sequence: 107, threadId: thread.id });
+  });
+  renameCommands.length = 0;
+
+  await t.test('checks ownership again when a raw title changes away and back during a lookup', async () => {
+    const rawTitle = 'sidequest:returned check the queue';
+    const thread = makeThread({ id: 'mcp:launch:sq-returned', title: rawTitle });
+    const stale = Promise.withResolvers();
+    const current = Promise.withResolvers();
+    snapshotThreads.push(thread);
+    pendingLookups.set(thread.id, stale.promise);
+    sendUpdate(thread);
+    await waitFor(() => lookups.has(thread.id));
+
+    const beforePlainTitle = ackCount;
+    thread.title = 'Check the queue';
+    sendUpdate(thread);
+    await waitFor(() => ackCount > beforePlainTitle);
+    const beforeRawTitle = ackCount;
+    thread.title = rawTitle;
+    sendUpdate(thread);
+    await waitFor(() => ackCount > beforeRawTitle);
+    pendingLookups.set(thread.id, current.promise);
+    stale.resolve(new Set(['sidequest:returned']));
+
+    const renamed = () => renameCommands.some(c => c.threadId === thread.id);
+    await waitFor(() => lookups.get(thread.id) === 2 || renamed());
+    assert.equal(renamed(), false);
+    assert.equal(lookups.get(thread.id), 2);
+    current.resolve(new Set(['sidequest:returned']));
+    await waitFor(renamed);
+  });
+  renameCommands.length = 0;
+
   await t.test('retries an exhausted coord lookup when the raw title returns', async () => {
     const exhaustedLookups = provenanceRetries + 1;
     await waitFor(() => lookups.get(neverSq.id) >= exhaustedLookups);
@@ -668,17 +720,31 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   );
   renameCommands.length = 0;
 
-  // 4b. A rejected rename whose connection drops before the backoff ends is still retried on the new one.
-  const dropSq = makeThread({ id: 'mcp:launch:sq-drop', title: 'sidequest:drop across reconnect' });
-  snapshotThreads.push(dropSq);
-  rejectNextRename = true;
-  sendUpdate({ ...dropSq });
-  await waitFor(() => logs.some(l => l.includes('failed to rename mcp:launch:sq-drop')));
-  const connBeforeDrop = wsConnections;
-  activeServerSocket.close();
-  await waitFor(() => wsConnections > connBeforeDrop && dropSq.title === '◇ across reconnect', 2500);
+  await t.test('keeps rename backoff across a project enrichment snapshot and reconnect', async () => {
+    const dropSq = makeThread({ id: 'mcp:launch:sq-drop', title: 'sidequest:drop across reconnect' });
+    snapshotThreads.push(dropSq);
+    rejectNextRename = true;
+    sendUpdate({ ...dropSq });
+    await waitFor(() => logs.some(l => l.includes('failed to rename mcp:launch:sq-drop')));
+
+    const beforeEnrichment = ackCount;
+    sendStreamItem({
+      kind: 'snapshot',
+      snapshot: { snapshotSequence: 106, projects: [], threads: [], archivedThreads: [] },
+      resolvedRepositoryIdentityRoots: ['/tmp/enriched-project'],
+    });
+    await waitFor(() => ackCount > beforeEnrichment);
+
+    const connBeforeDrop = wsConnections;
+    const beforeReconnect = ackCount;
+    activeServerSocket.close();
+    await waitFor(() => wsConnections > connBeforeDrop && ackCount > beforeReconnect);
+    assert.equal(lookups.get(dropSq.id), 1, 'the new connection must wait out the backoff');
+    await waitFor(() => dropSq.title === '◇ across reconnect', 2500);
+  });
 
   // 5. Transport drop mid-dispatch does NOT poison threadBackoff: reconnect immediately snoozes it.
+  const shellCallsBeforeSnooze = httpShellCalls;
   let dropNextDispatch = true;
   const origDispatchCount = snoozeCommands.length;
   // Re-attach handler check via a thread that triggers a disconnect before reply.
@@ -721,6 +787,6 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   const failLogsBeforeStop = logs.filter(l => l.includes('failed to snooze')).length;
   await handle.stop();
   assert.equal(interruptReceived, true);
-  assert.equal(httpShellCalls, 0);
+  assert.equal(httpShellCalls, shellCallsBeforeSnooze);
   assert.equal(logs.filter(l => l.includes('failed to snooze')).length, failLogsBeforeStop);
 });
