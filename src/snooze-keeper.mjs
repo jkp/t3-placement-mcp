@@ -1,5 +1,6 @@
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { appendFile, chmod, mkdir, readFile, stat } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -86,49 +87,111 @@ export function selectThreadsToSnooze(
 }
 
 // coord launch keys (`sub:<init>/<scope> <what>` etc., no space after the colon) and the role glyph each
-// launched thread is renamed to. Mirrors coord's `launch_key`: the key runs to the first whitespace (Rust
-// `char::is_whitespace`, which also counts U+0085), has no backslash, and a sub key is exactly
-// `<initiative>/<scope>`.
-const WS = '\\s\\u0085';
-const LAUNCH_KEY_RE = new RegExp(`^(main|sidequest|incident|sub):([^${WS}]+)(?:[${WS}]+([\\s\\S]*))?$`, 'i');
-const EDGE_WS_RE = new RegExp(`^[${WS}]+|[${WS}]+$`, 'g');
+// launched thread is renamed to. Mirrors coord's `launch_key` and `normalize_key`: whitespace is Unicode
+// White_Space (Rust `char::is_whitespace`), the key has no backslash, and a sub key is `<initiative>/<scope>`.
+const LAUNCH_KEY_RE = /^(main|sidequest|incident|sub):([^\p{White_Space}]+)(?:\p{White_Space}+([\s\S]*))?$/iu;
+const EDGE_WS_RE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+const INNER_WS_RE = /\p{White_Space}+/gu;
 const ROLE_GLYPHS = { main: '◆', sidequest: '◇', incident: '⚠', sub: '↳' };
 
-/** The role-glyph title for a thread still titled with its raw coord launch key, or null. */
-export function roleTitleFor(rawTitle) {
+/** coord's key normalization: NFC, invisible characters dropped, whitespace collapsed, lower case. */
+function normalizeKey(key) {
+  return key
+    .normalize('NFC')
+    .replace(/[​-‍⁠﻿]/g, '')
+    .replace(INNER_WS_RE, ' ')
+    .replace(EDGE_WS_RE, '')
+    .toLowerCase();
+}
+
+/** `{ kind, key, title }` (normalized key, role-glyph title) for a raw coord launch-key title, or null. */
+export function parseLaunchTitle(rawTitle) {
   const trimmed = typeof rawTitle === 'string' ? rawTitle.replace(EDGE_WS_RE, '') : '';
   const match = LAUNCH_KEY_RE.exec(trimmed);
   if (!match) return null;
   const kind = match[1].toLowerCase();
-  const key = match[2];
-  const what = (match[3] ?? '').replace(new RegExp(`[${WS}]+`, 'g'), ' ').trim();
-  if (key.includes('\\')) return null;
+  const rawKey = match[2];
+  const what = (match[3] ?? '').replace(INNER_WS_RE, ' ').replace(EDGE_WS_RE, '');
+  if (rawKey.includes('\\')) return null;
   if (kind === 'sub') {
-    const parts = key.split('/');
+    const rawParts = rawKey.split('/');
+    const parts = rawParts.map(normalizeKey);
     if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
-    return what ? `${ROLE_GLYPHS.sub} ${parts[1]}: ${what}` : `${ROLE_GLYPHS.sub} ${parts[1]}`;
+    const scope = rawParts[1];
+    return {
+      kind,
+      key: parts.join('/'),
+      title: what ? `${ROLE_GLYPHS.sub} ${scope}: ${what}` : `${ROLE_GLYPHS.sub} ${scope}`,
+    };
   }
-  return `${ROLE_GLYPHS[kind]} ${what || key}`;
+  const key = normalizeKey(rawKey);
+  if (!key) return null;
+  return { kind, key, title: `${ROLE_GLYPHS[kind]} ${what || rawKey}` };
 }
 
 /**
- * Agent threads launched through `t3_thread_launch` (id `mcp:launch:…`, the only launch coord claims a key
- * for) still titled with a raw coord launch key, with their role-glyph title. Unlike snoozing, renaming
- * ignores snooze state and user messages: the raw key is never a wanted title.
+ * Agent-launched top-level threads still titled with a raw coord launch key: rename candidates. Unlike
+ * snoozing, renaming ignores snooze state and user messages, since the raw key is never a wanted title. A
+ * candidate is renamed only after coord confirms the thread owns that key (`coordOwnedKeys`).
  */
 export function selectThreadsToRename(threads) {
   if (!Array.isArray(threads)) return [];
   const targets = [];
   for (const thread of threads) {
-    if (!thread || typeof thread.id !== 'string' || !thread.id.startsWith('mcp:launch:')) continue;
+    if (!thread || typeof thread.id !== 'string' || !thread.id) continue;
     if (thread.deletedAt != null || thread.archivedAt != null) continue;
     if (thread.settledAt != null || thread.settledOverride === 'settled') continue;
     if (isNestedChildThread(thread)) continue;
     if (thread.createdBy !== 'agent') continue;
-    const title = roleTitleFor(thread.title);
-    if (title) targets.push({ threadId: thread.id, from: thread.title, title, reason: 'role_glyph_rename' });
+    const parsed = parseLaunchTitle(thread.title);
+    if (!parsed) continue;
+    targets.push({
+      threadId: thread.id,
+      from: thread.title,
+      title: parsed.title,
+      coordKey: `${parsed.kind}:${parsed.key}`,
+      reason: 'role_glyph_rename',
+    });
   }
   return targets;
+}
+
+/** The `kind:key` entries listed under `keys:` in `coord status` output. */
+export function parseCoordStatusKeys(stdout) {
+  const keys = new Set();
+  let inKeys = false;
+  for (const line of String(stdout).split('\n')) {
+    if (line.startsWith('keys:')) {
+      inKeys = true;
+      continue;
+    }
+    if (!inKeys) continue;
+    const m = /^\s+((?:main|sidequest|incident|sub):\S+)\s/.exec(line);
+    if (!m) break;
+    keys.add(m[1].toLowerCase());
+  }
+  return keys;
+}
+
+/** `$COORD_BIN`, else the mise shim (as the coord hooks resolve it; daemons may lack mise on PATH), else `coord`. */
+function defaultCoordBin() {
+  const explicit = process.env.COORD_BIN?.trim();
+  if (explicit) return explicit;
+  const shim = join(homedir(), '.local/share/mise/shims/coord');
+  return existsSync(shim) ? shim : 'coord';
+}
+
+/**
+ * The coord keys `threadId` owns in the shared registry (`coord status` as that thread): the provenance that a
+ * raw-key title came from a coord launch. Rejects on any coord failure, and nothing is renamed then.
+ */
+export function coordOwnedKeys(threadId, { coordBin = 'coord', timeoutMs = 10_000 } = {}) {
+  const env = { ...process.env, T3CODE_THREAD_ID: threadId };
+  return new Promise((resolve, reject) => {
+    execFile(coordBin, ['status'], { env, timeout: timeoutMs }, (err, stdout) =>
+      err ? reject(err) : resolve(parseCoordStatusKeys(stdout)),
+    );
+  });
 }
 
 function renameCommand(target) {
@@ -248,8 +311,14 @@ export function createSnoozeKeeper({
   snoozedUntil = INDEFINITE_SNOOZE_UNTIL,
   timeoutMs = 15000,
   origin: explicitOrigin = null,
+  ownedKeys = threadId => coordOwnedKeys(threadId, { coordBin: defaultCoordBin() }),
 } = {}) {
   let verifiedKey = null;
+
+  /** Whether coord's registry shows `target`'s thread owning the key its raw title names. */
+  async function isCoordLaunch(target) {
+    return (await ownedKeys(target.threadId)).has(target.coordKey);
+  }
 
   async function resolveOrigin() {
     if (explicitOrigin) return validateLoopbackOrigin(explicitOrigin);
@@ -355,7 +424,20 @@ export function createSnoozeKeeper({
           errors.push({ threadId: target.threadId, error: err?.message ?? String(err) });
         }
       };
-      for (const target of renames) await dispatch(target, renameCommand(target), renamed);
+      const shellPath = '/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true';
+      for (const target of renames) {
+        try {
+          if (!(await isCoordLaunch(target))) continue;
+          // Re-read just before writing, so the race with a custom title spans one read and one write.
+          const fresh = await request(shellPath);
+          const current = (fresh.threads ?? []).find(th => th?.id === target.threadId);
+          if (current?.title !== target.from) continue;
+        } catch (err) {
+          errors.push({ threadId: target.threadId, error: err?.message ?? String(err) });
+          continue;
+        }
+        await dispatch(target, renameCommand(target), renamed);
+      }
       for (const target of targets) {
         await dispatch(
           target,
@@ -377,6 +459,7 @@ export function createSnoozeKeeper({
 
   return {
     reconcileOnce,
+    isCoordLaunch,
     connectRpcSocket,
     invalidateVerification,
     recordAudit,
@@ -394,6 +477,8 @@ export function startSnoozeKeeper({
   reconnectMaxMs = 30_000,
   echoWindowMs = 1500,
   errorBackoffMs = 60_000,
+  provenanceRetries = 5,
+  provenanceRetryMs = 2000,
   logger = console,
   ...options
 } = {}) {
@@ -512,9 +597,28 @@ export function startSnoozeKeeper({
       // the rename's echo) must not write it again over a newer title.
       // shortcut: T3's thread.metadata.update has no expected-title check, so a title set in the
       // milliseconds between the shell event and this write can be overwritten; upgrade when T3 adds one.
-      const renamedFrom = new Set();
-      const latestSeen = new Map(); // threadId -> latest thread object, for a retry after backoff
-      const retryTimers = new Set();
+      const renamedFrom = new Map(); // threadId -> raw title already renamed (or being renamed)
+      const latestSeen = new Map(); // threadId -> latest thread object, for rechecks of idle threads
+      const recheckTimers = new Map(); // threadId -> timer
+      const provenanceMisses = new Map(); // threadId -> rechecks spent waiting for coord's claim
+      const forgetRename = threadId => {
+        renamedFrom.delete(threadId);
+        latestSeen.delete(threadId);
+        provenanceMisses.delete(threadId);
+        clearTimeout(recheckTimers.get(threadId));
+        recheckTimers.delete(threadId);
+      };
+      // An idle thread sends no further updates, so a recheck re-evaluates its latest known state.
+      const scheduleRecheck = (threadId, delayMs) => {
+        if (stopped || recheckTimers.has(threadId)) return;
+        const timer = setTimeout(() => {
+          recheckTimers.delete(threadId);
+          const latest = latestSeen.get(threadId);
+          if (latest) evaluateRenames([latest]);
+        }, Math.max(20, delayMs));
+        timer.unref?.();
+        recheckTimers.set(threadId, timer);
+      };
       const evaluateRenames = threads => {
         if (stopped || socket.readyState !== WebSocket.OPEN) return;
         const nowMs = Date.now();
@@ -523,39 +627,58 @@ export function startSnoozeKeeper({
         }
         for (const target of selectThreadsToRename(threads)) {
           const { threadId } = target;
-          const once = `${threadId}\u0000${target.from}`;
-          if (renamedFrom.has(once)) continue;
+          if (renamedFrom.get(threadId) === target.from) continue;
           const backoffKey = `rename:${threadId}`;
           const backoff = threadBackoff.get(backoffKey);
-          if (backoff && backoff.untilMs > nowMs) continue;
-          renamedFrom.add(once);
+          if (backoff && backoff.untilMs > nowMs) {
+            scheduleRecheck(threadId, backoff.untilMs - nowMs);
+            continue;
+          }
+          renamedFrom.set(threadId, target.from);
+          const failed = msg => {
+            if (renamedFrom.get(threadId) === target.from) renamedFrom.delete(threadId);
+            if (stopped) return;
+            const isTransportDrop =
+              socket.readyState !== WebSocket.OPEN || /WebSocket|socket not open/i.test(msg);
+            if (isTransportDrop) return; // the reconnect snapshot re-evaluates it
+            const prev = threadBackoff.get(backoffKey);
+            threadBackoff.set(backoffKey, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
+            if (prev?.lastMessage !== msg) {
+              logger.error(`[t3-snooze-keeper] failed to rename ${threadId}: ${msg}`);
+            }
+            scheduleRecheck(threadId, errorBackoffMs);
+          };
           const work = (async () => {
+            let owned;
+            try {
+              owned = await keeper.isCoordLaunch(target);
+            } catch (err) {
+              failed(`coord status: ${err?.message ?? String(err)}`);
+              return;
+            }
+            if (!owned) {
+              // coord claims a launch's key in the background, so the claim can trail the thread.
+              renamedFrom.delete(threadId);
+              const misses = (provenanceMisses.get(threadId) ?? 0) + 1;
+              provenanceMisses.set(threadId, misses);
+              if (misses <= provenanceRetries) scheduleRecheck(threadId, provenanceRetryMs * 2 ** (misses - 1));
+              return;
+            }
+            provenanceMisses.delete(threadId);
+            // Skip if the title changed while coord was asked, so only the write itself can race.
+            if (latestSeen.get(threadId)?.title !== target.from) {
+              renamedFrom.delete(threadId);
+              return;
+            }
             try {
               await sendRpc('orchestration.dispatchCommand', renameCommand(target));
-              threadBackoff.delete(backoffKey);
-              logger.error(`[t3-snooze-keeper] renamed ${threadId} (${target.from} -> ${target.title})`);
-              await keeper.recordAudit(target, Date.now());
             } catch (err) {
-              renamedFrom.delete(once);
-              if (stopped) return;
-              const msg = err?.message ?? String(err);
-              const isTransportDrop =
-                socket.readyState !== WebSocket.OPEN || /WebSocket|socket not open/i.test(msg);
-              if (isTransportDrop) return; // the reconnect snapshot retries it
-              const prev = threadBackoff.get(backoffKey);
-              threadBackoff.set(backoffKey, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
-              if (prev?.lastMessage !== msg) {
-                logger.error(`[t3-snooze-keeper] failed to rename ${threadId}: ${msg}`);
-              }
-              // An idle thread sends no further updates, so retry from its latest known state.
-              const timer = setTimeout(() => {
-                retryTimers.delete(timer);
-                const latest = latestSeen.get(threadId);
-                if (latest) evaluateRenames([latest]);
-              }, errorBackoffMs);
-              timer.unref?.();
-              retryTimers.add(timer);
+              failed(err?.message ?? String(err));
+              return;
             }
+            threadBackoff.delete(backoffKey);
+            logger.error(`[t3-snooze-keeper] renamed ${threadId} (${target.from} -> ${target.title})`);
+            await keeper.recordAudit(target, Date.now());
           })();
           activeDispatches.add(work);
           void work.finally(() => activeDispatches.delete(work));
@@ -680,7 +803,7 @@ export function startSnoozeKeeper({
             deferredCandidate.delete(thread.id);
             threadBackoff.delete(thread.id);
             threadBackoff.delete(`rename:${thread.id}`);
-            latestSeen.delete(thread.id);
+            forgetRename(thread.id);
             return;
           }
           evaluateRenames([thread]);
@@ -700,7 +823,7 @@ export function startSnoozeKeeper({
           deferredCandidate.delete(item.threadId);
           threadBackoff.delete(item.threadId);
           threadBackoff.delete(`rename:${item.threadId}`);
-          latestSeen.delete(item.threadId);
+          forgetRename(item.threadId);
         }
       };
 
@@ -800,8 +923,8 @@ export function startSnoozeKeeper({
           socket.removeEventListener('close', onClose);
           for (const t of awaitingSnoozeEcho.values()) clearTimeout(t);
           awaitingSnoozeEcho.clear();
-          for (const t of retryTimers) clearTimeout(t);
-          retryTimers.clear();
+          for (const t of recheckTimers.values()) clearTimeout(t);
+          recheckTimers.clear();
           deferredCandidate.clear();
           failAllPending(reason);
           finish(reason);

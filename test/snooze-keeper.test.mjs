@@ -9,6 +9,7 @@ import {
   INDEFINITE_SNOOZE_UNTIL,
   createSnoozeKeeper,
   hasExactOperateScopes,
+  parseCoordStatusKeys,
   selectThreadsToRename,
   selectThreadsToSnooze,
   startSnoozeKeeper,
@@ -100,8 +101,9 @@ test('selectThreadsToRename turns raw coord launch keys into role-glyph titles a
     makeThread({ id: L('two-slashes'), title: 'sub:init/repo/part Work' }),
     makeThread({ id: L('no-slash'), title: 'sub:repo Work' }),
     makeThread({ id: L('backslash'), title: 'sidequest:a\\b Work' }),
-    // Not ours to rename: not a coord launch, user-made, settled, archived, a child.
-    makeThread({ id: 'mcp:scheduled-1', title: 'incident:db Check replication' }),
+    // A zero-width no-break space is dropped from the key, as coord normalizes it.
+    makeThread({ id: 'mcp:bom', title: 'incident:﻿DB Fix' }),
+    // Not ours to rename: user-made, settled, archived, a child.
     makeThread({ id: L('user-made'), title: 'sub:init/x y', createdBy: 'user' }),
     makeThread({ id: L('settled'), title: 'sub:init/x y', settledAt: '2026-12-10T09:30:00.000Z' }),
     makeThread({ id: L('archived'), title: 'sub:init/x y', archivedAt: '2026-12-10T09:30:00.000Z' }),
@@ -109,21 +111,36 @@ test('selectThreadsToRename turns raw coord launch keys into role-glyph titles a
   ];
 
   assert.deepEqual(
-    selectThreadsToRename(threads).map(t => [t.threadId, t.title]),
+    selectThreadsToRename(threads).map(t => [t.threadId, t.coordKey, t.title]),
     [
-      [L('sub'), '↳ container-spike: Prove per-dev T3 containers'],
-      [L('pool'), '↳ supertest@orchestra: worker pool'],
-      [L('sub-bare'), '↳ verity'],
-      [L('sq'), '◇ look into it'],
-      [L('inc'), '⚠ Postgres is down'],
-      [L('nel'), '⚠ Postgres'],
-      [L('main'), '◆ Fix workflows'],
-      [L('main-bare'), '◆ wf-fixes'],
+      [L('sub'), 'sub:dev-nodes/container-spike', '↳ container-spike: Prove per-dev T3 containers'],
+      [L('pool'), 'sub:init/supertest@orchestra', '↳ supertest@orchestra: worker pool'],
+      [L('sub-bare'), 'sub:init/verity', '↳ verity'],
+      [L('sq'), 'sidequest:flaky-ci', '◇ look into it'],
+      [L('inc'), 'incident:db-down', '⚠ Postgres is down'],
+      [L('nel'), 'incident:db-down', '⚠ Postgres'],
+      [L('main'), 'main:wf-fixes', '◆ Fix workflows'],
+      [L('main-bare'), 'main:wf-fixes', '◆ wf-fixes'],
+      ['mcp:bom', 'incident:db', '⚠ Fix'],
     ],
   );
   // A renamed thread is never selected again.
   const renamed = selectThreadsToRename(threads).map(t => makeThread({ id: t.threadId, title: t.title }));
   assert.deepEqual(selectThreadsToRename(renamed), []);
+});
+
+test('parseCoordStatusKeys reads the keys a thread owns from coord status output', () => {
+  const out = [
+    'thread: mcp:launch:abc',
+    'delegated child: no',
+    'keys:',
+    '  sidequest:Workflow-Fixes-1214 coord-ini-84519d3b4f186b96 sidequest: workflow-fixes-1214 — Fix things',
+    '  sub:init/verity coord-ini-1 sub: init/verity',
+    'bypass: off',
+    'hooks: on',
+  ].join('\n');
+  assert.deepEqual([...parseCoordStatusKeys(out)], ['sidequest:workflow-fixes-1214', 'sub:init/verity']);
+  assert.deepEqual([...parseCoordStatusKeys('thread: x\nkeys: none\nbypass: off\n')], []);
 });
 
 test('validateLoopbackOrigin rejects non-loopback hosts and hasExactOperateScopes enforces least privilege', () => {
@@ -226,7 +243,10 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
     await rm(root, { recursive: true, force: true });
   });
 
-  const keeper = createSnoozeKeeper({ baseDir: root, sessionFile, logFile, timeoutMs: 2000 });
+  // coord's registry, as `coord status` would report it per thread.
+  const owned = new Map([['mcp:launch:raw', new Set(['sub:dev-nodes/spike'])]]);
+  const ownedKeys = async id => owned.get(id) ?? new Set();
+  const keeper = createSnoozeKeeper({ baseDir: root, sessionFile, logFile, timeoutMs: 2000, ownedKeys });
 
   // First tick snoozes only the sub-coordinator (never the ◇ side quest) and writes 1 audit line.
   const r1 = await keeper.reconcileOnce({ nowMs: NOW });
@@ -267,12 +287,17 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
   assert.equal(r4.errors.length, 1);
   closeAfterFirst = false;
 
-  // A sub launched with its raw coord key is renamed to its ↳ title and snoozed in the same tick.
-  shellThreads = [makeThread({ id: 'mcp:launch:raw', title: 'sub:dev-nodes/spike Prove it' })];
+  // A sub launched with its raw coord key is renamed to its ↳ title and snoozed in the same tick; a
+  // key-like title coord never claimed for that thread (a scheduled task, another launcher) is left alone.
+  shellThreads = [
+    makeThread({ id: 'mcp:launch:raw', title: 'sub:dev-nodes/spike Prove it' }),
+    makeThread({ id: 'mcp:launch:scheduled', title: 'incident:db Check replication' }),
+  ];
   dispatched.length = 0;
   const r5 = await keeper.reconcileOnce({ nowMs: NOW + 17_000 });
   assert.deepEqual(r5.errors, []);
   assert.deepEqual(r5.renamed.map(r => [r.threadId, r.title]), [['mcp:launch:raw', '↳ spike: Prove it']]);
+  assert.equal(shellThreads[1].title, 'incident:db Check replication');
   assert.deepEqual(r5.snoozed.map(s => s.threadId), ['mcp:launch:raw']);
   assert.equal(shellThreads[0].title, '↳ spike: Prove it');
   assert.equal(shellThreads[0].snoozedUntil, INDEFINITE_SNOOZE_UNTIL);
@@ -420,6 +445,13 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   );
 
   const logs = [];
+  // coord's registry: thread id -> keys it owns. Raw-key threads in this test own their key unless noted.
+  const claimed = new Map([
+    ['mcp:launch:sq-raw', 'sidequest:probe'],
+    ['mcp:launch:sq-idle', 'sidequest:idle'],
+    ['mcp:launch:sq-drop', 'sidequest:drop'],
+    ['mcp:launch:sub-after-drop', 'sub:init/repo2'],
+  ]);
   const handle = startSnoozeKeeper({
     baseDir: root,
     sessionFile,
@@ -429,6 +461,9 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     reconnectMaxMs: 120,
     echoWindowMs: 150,
     errorBackoffMs: 150,
+    provenanceRetries: 4,
+    provenanceRetryMs: 40,
+    ownedKeys: async id => new Set(claimed.has(id) ? [claimed.get(id)] : []),
     timeoutMs: 2000,
     logger: { error: msg => logs.push(msg) },
   });
@@ -495,6 +530,22 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   assert.deepEqual(renameCommands.map(c => c.threadId), ['mcp:launch:sq-idle']);
   renameCommands.length = 0;
 
+  // 2d. A raw-key title is renamed only once coord shows the thread owning that key: a claim that lands
+  // after the thread appears is picked up, and a thread coord never claims keeps its title.
+  const lateSq = makeThread({ id: 'mcp:launch:sq-late', title: 'sidequest:late arrives later' });
+  const neverSq = makeThread({ id: 'mcp:launch:sq-never', title: 'sidequest:never not coord' });
+  snapshotThreads.push(lateSq, neverSq);
+  sendUpdate({ ...lateSq });
+  sendUpdate({ ...neverSq });
+  await new Promise(r => setTimeout(r, 60));
+  assert.deepEqual(renameCommands, []);
+  claimed.set('mcp:launch:sq-late', 'sidequest:late');
+  await waitFor(() => lateSq.title === '◇ arrives later', 2500);
+  await new Promise(r => setTimeout(r, 700));
+  assert.deepEqual(renameCommands.map(c => c.threadId), ['mcp:launch:sq-late']);
+  assert.equal(neverSq.title, 'sidequest:never not coord');
+  renameCommands.length = 0;
+
   // 3. Heartbeat Ping/Pong keeps the live connection healthy.
   await waitFor(() => pingCount >= 1);
   assert.equal(wsConnections, 1);
@@ -510,6 +561,17 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     [renameCommands[0].threadId, renameCommands[0].title],
     ['mcp:launch:sub-after-drop', '↳ repo2: slice'],
   );
+  renameCommands.length = 0;
+
+  // 4b. A rejected rename whose connection drops before the backoff ends is still retried on the new one.
+  const dropSq = makeThread({ id: 'mcp:launch:sq-drop', title: 'sidequest:drop across reconnect' });
+  snapshotThreads.push(dropSq);
+  rejectNextRename = true;
+  sendUpdate({ ...dropSq });
+  await waitFor(() => logs.some(l => l.includes('failed to rename mcp:launch:sq-drop')));
+  const connBeforeDrop = wsConnections;
+  activeServerSocket.close();
+  await waitFor(() => wsConnections > connBeforeDrop && dropSq.title === '◇ across reconnect', 2500);
 
   // 5. Transport drop mid-dispatch does NOT poison threadBackoff: reconnect immediately snoozes it.
   let dropNextDispatch = true;
