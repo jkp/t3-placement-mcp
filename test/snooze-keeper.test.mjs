@@ -282,7 +282,11 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
 
   // coord's registry, as `coord status` would report it per thread.
   const owned = new Map([['mcp:launch:raw', new Set(['sub:dev-nodes/spike'])]]);
-  const ownedKeys = async id => owned.get(id) ?? new Set();
+  const lookups = new Set();
+  const ownedKeys = async id => {
+    lookups.add(id);
+    return owned.get(id) ?? new Set();
+  };
   const keeper = createSnoozeKeeper({ baseDir: root, sessionFile, logFile, timeoutMs: 2000, ownedKeys });
 
   // First tick snoozes only the sub-coordinator (never the ◇ side quest) and writes 1 audit line.
@@ -340,6 +344,23 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
   assert.equal(shellThreads[0].snoozedUntil, INDEFINITE_SNOOZE_UNTIL);
   const r6 = await keeper.reconcileOnce({ nowMs: NOW + 18_000 });
   assert.deepEqual([r6.renamed.length, r6.snoozed.length], [0, 0]);
+
+  await t.test('skips renaming a thread settled during the coord lookup', async () => {
+    const thread = makeThread({ id: 'mcp:launch:settled', title: 'sidequest:settled check the queue' });
+    const lookup = Promise.withResolvers();
+    shellThreads = [thread];
+    dispatched.length = 0;
+    owned.set(thread.id, lookup.promise);
+
+    const reconciliation = keeper.reconcileOnce({ nowMs: NOW + 19_000 });
+    await waitFor(() => lookups.has(thread.id));
+    thread.settledAt = new Date(NOW).toISOString();
+    lookup.resolve(new Set(['sidequest:settled']));
+
+    const result = await reconciliation;
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(dispatched.filter(req => req.payload.type === 'thread.metadata.update'), []);
+  });
 
   // Over-permissive session file permissions are rejected.
   await chmod(sessionFile, 0o644);
@@ -482,6 +503,9 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   );
 
   const logs = [];
+  const lookups = new Map();
+  const pendingLookups = new Map();
+  const provenanceRetries = 4;
   // coord's registry: thread id -> keys it owns. Raw-key threads in this test own their key unless noted.
   const claimed = new Map([
     ['mcp:launch:sq-raw', 'sidequest:probe'],
@@ -498,9 +522,12 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     reconnectMaxMs: 120,
     echoWindowMs: 150,
     errorBackoffMs: 150,
-    provenanceRetries: 4,
+    provenanceRetries,
     provenanceRetryMs: 40,
-    ownedKeys: async id => new Set(claimed.has(id) ? [claimed.get(id)] : []),
+    ownedKeys: async id => {
+      lookups.set(id, (lookups.get(id) ?? 0) + 1);
+      return pendingLookups.get(id) ?? new Set(claimed.has(id) ? [claimed.get(id)] : []);
+    },
     timeoutMs: 2000,
     logger: { error: msg => logs.push(msg) },
   });
@@ -542,12 +569,12 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   // carrying the raw title is delivered after the rename's echo.
   const rawSq = makeThread({ id: 'mcp:launch:sq-raw', title: 'sidequest:probe look into it' });
   snapshotThreads.push(rawSq);
-  const sendUpdate = thread =>
+  const sendUpdate = (thread, location = 'active') =>
     activeServerSocket.send(
       JSON.stringify({
         _tag: 'Chunk',
         requestId: subRequestId,
-        values: [{ kind: 'thread.updated', sequence: 106, location: 'active', thread }],
+        values: [{ kind: 'thread.updated', sequence: 106, location, thread }],
       }) + '\n',
     );
   sendUpdate({ ...rawSq });
@@ -582,6 +609,46 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   await new Promise(r => setTimeout(r, 700));
   assert.deepEqual(renameCommands.map(c => c.threadId), ['mcp:launch:sq-late']);
   assert.equal(neverSq.title, 'sidequest:never not coord');
+  renameCommands.length = 0;
+
+  await t.test('skips renaming a thread archived during the coord lookup', async () => {
+    const thread = makeThread({ id: 'mcp:launch:sq-archived', title: 'sidequest:archived check the queue' });
+    const lookup = Promise.withResolvers();
+    pendingLookups.set(thread.id, lookup.promise);
+    sendUpdate(thread);
+    await waitFor(() => lookups.has(thread.id));
+
+    const archived = { ...thread, archivedAt: new Date(NOW).toISOString() };
+    const beforeArchive = ackCount;
+    sendUpdate(archived, 'archived');
+    await waitFor(() => ackCount > beforeArchive);
+    lookup.resolve(new Set(['sidequest:archived']));
+
+    // The next acknowledgment arrives after the lookup continuation has had a chance to dispatch.
+    const afterArchive = ackCount;
+    sendUpdate(archived, 'archived');
+    await waitFor(() => ackCount > afterArchive);
+    assert.deepEqual(renameCommands.filter(c => c.threadId === thread.id), []);
+  });
+  renameCommands.length = 0;
+
+  await t.test('retries an exhausted coord lookup when the raw title returns', async () => {
+    const exhaustedLookups = provenanceRetries + 1;
+    await waitFor(() => lookups.get(neverSq.id) >= exhaustedLookups);
+    assert.equal(lookups.get(neverSq.id), exhaustedLookups);
+    const beforePlainTitle = ackCount;
+    sendUpdate({ ...neverSq, title: 'Check the queue' });
+    await waitFor(() => ackCount > beforePlainTitle);
+
+    claimed.set(neverSq.id, 'sidequest:never');
+    const beforeRawTitle = ackCount;
+    sendUpdate({ ...neverSq });
+    await waitFor(() => ackCount > beforeRawTitle);
+    assert.equal(lookups.get(neverSq.id), exhaustedLookups + 1);
+    await waitFor(() => renameCommands.some(c => c.threadId === neverSq.id));
+    assert.deepEqual(renameCommands.filter(c => c.threadId === neverSq.id).map(c => c.title), ['◇ not coord']);
+  });
+  claimed.delete(neverSq.id);
   renameCommands.length = 0;
 
   // 3. Heartbeat Ping/Pong keeps the live connection healthy.
