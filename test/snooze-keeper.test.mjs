@@ -81,36 +81,44 @@ test('selectThreadsToSnooze targets unsnoozed untouched agent sub-coordinators o
 });
 
 test('selectThreadsToRename turns raw coord launch keys into role-glyph titles and leaves everything else alone', () => {
+  const L = id => `mcp:launch:${id}`;
   const threads = [
-    makeThread({ id: 'sub', title: 'sub:dev-nodes/container-spike Prove per-dev T3 containers' }),
-    makeThread({ id: 'pool', title: 'sub:init/supertest@orchestra worker pool', snoozedUntil: INDEFINITE_SNOOZE_UNTIL }),
-    makeThread({ id: 'sub-bare', title: 'sub:init/verity' }),
-    makeThread({ id: 'sq', title: 'Sidequest:flaky-ci look into it', latestUserAuthoredMessageAt: '2026-12-10T09:50:00.000Z' }),
-    makeThread({ id: 'inc', title: 'incident:db-down Postgres is down' }),
-    makeThread({ id: 'main', title: 'main:wf-fixes Fix workflows' }),
-    makeThread({ id: 'main-bare', title: 'main:wf-fixes' }),
-    // Already named, plain, or not a key (space after the colon).
-    makeThread({ id: 'glyph', title: '↳ verity: Worker' }),
-    makeThread({ id: 'plain', title: 'Review PR' }),
-    makeThread({ id: 'spaced', title: 'Incident: Fix the build' }),
-    makeThread({ id: 'no-key', title: 'sidequest: ' }),
-    // Not ours to rename.
-    makeThread({ id: 'user-made', title: 'sub:init/x y', createdBy: 'user' }),
-    makeThread({ id: 'settled', title: 'sub:init/x y', settledAt: '2026-12-10T09:30:00.000Z' }),
-    makeThread({ id: 'archived', title: 'sub:init/x y', archivedAt: '2026-12-10T09:30:00.000Z' }),
-    makeThread({ id: 'thread:delegated-task:abc', title: 'sub:init/x y' }),
+    makeThread({ id: L('sub'), title: 'sub:dev-nodes/container-spike Prove per-dev T3 containers' }),
+    makeThread({ id: L('pool'), title: 'sub:init/supertest@orchestra worker pool', snoozedUntil: INDEFINITE_SNOOZE_UNTIL }),
+    makeThread({ id: L('sub-bare'), title: 'sub:init/verity' }),
+    makeThread({ id: L('sq'), title: 'Sidequest:flaky-ci look into it', latestUserAuthoredMessageAt: '2026-12-10T09:50:00.000Z' }),
+    makeThread({ id: L('inc'), title: 'incident:db-down Postgres\nis down' }),
+    makeThread({ id: L('nel'), title: 'incident:db-down\u0085Postgres' }),
+    makeThread({ id: L('main'), title: 'main:wf-fixes Fix workflows' }),
+    makeThread({ id: L('main-bare'), title: 'main:wf-fixes' }),
+    // Already named, plain, not a key, or a key coord rejects.
+    makeThread({ id: L('glyph'), title: '↳ verity: Worker' }),
+    makeThread({ id: L('plain'), title: 'Review PR' }),
+    makeThread({ id: L('spaced'), title: 'Incident: Fix the build' }),
+    makeThread({ id: L('no-key'), title: 'sidequest: ' }),
+    makeThread({ id: L('no-init'), title: 'sub:/repo Work' }),
+    makeThread({ id: L('two-slashes'), title: 'sub:init/repo/part Work' }),
+    makeThread({ id: L('no-slash'), title: 'sub:repo Work' }),
+    makeThread({ id: L('backslash'), title: 'sidequest:a\\b Work' }),
+    // Not ours to rename: not a coord launch, user-made, settled, archived, a child.
+    makeThread({ id: 'mcp:scheduled-1', title: 'incident:db Check replication' }),
+    makeThread({ id: L('user-made'), title: 'sub:init/x y', createdBy: 'user' }),
+    makeThread({ id: L('settled'), title: 'sub:init/x y', settledAt: '2026-12-10T09:30:00.000Z' }),
+    makeThread({ id: L('archived'), title: 'sub:init/x y', archivedAt: '2026-12-10T09:30:00.000Z' }),
+    makeThread({ id: L('child'), title: 'sub:init/x y', lineage: { parentThreadId: 'parent-1' } }),
   ];
 
   assert.deepEqual(
     selectThreadsToRename(threads).map(t => [t.threadId, t.title]),
     [
-      ['sub', '↳ container-spike: Prove per-dev T3 containers'],
-      ['pool', '↳ supertest@orchestra: worker pool'],
-      ['sub-bare', '↳ verity'],
-      ['sq', '◇ look into it'],
-      ['inc', '⚠ Postgres is down'],
-      ['main', '◆ Fix workflows'],
-      ['main-bare', '◆ wf-fixes'],
+      [L('sub'), '↳ container-spike: Prove per-dev T3 containers'],
+      [L('pool'), '↳ supertest@orchestra: worker pool'],
+      [L('sub-bare'), '↳ verity'],
+      [L('sq'), '◇ look into it'],
+      [L('inc'), '⚠ Postgres is down'],
+      [L('nel'), '⚠ Postgres'],
+      [L('main'), '◆ Fix workflows'],
+      [L('main-bare'), '◆ wf-fixes'],
     ],
   );
   // A renamed thread is never selected again.
@@ -294,6 +302,7 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   let interruptReceived = false;
   const snoozeCommands = [];
   const renameCommands = [];
+  let rejectNextRename = false;
 
   let snapshotThreads = [
     makeThread({ id: 'mcp:launch:sub-initial', title: '↳ repo: Initial sub' }),
@@ -358,6 +367,13 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
         }
         if (frame._tag === 'Request' && frame.tag === 'orchestration.dispatchCommand') {
           const match = snapshotThreads.find(th => th.id === frame.payload.threadId);
+          if (frame.payload.type === 'thread.metadata.update' && rejectNextRename) {
+            rejectNextRename = false;
+            socket.send(
+              JSON.stringify({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Failure', cause: 'busy' } }) + '\n',
+            );
+            continue;
+          }
           if (frame.payload.type === 'thread.metadata.update') {
             renameCommands.push(frame.payload);
             if (match) match.title = frame.payload.title;
@@ -412,6 +428,7 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     reconnectBaseMs: 40,
     reconnectMaxMs: 120,
     echoWindowMs: 150,
+    errorBackoffMs: 150,
     timeoutMs: 2000,
     logger: { error: msg => logs.push(msg) },
   });
@@ -448,6 +465,35 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   await waitFor(() => snoozeCommands.length === 2);
   assert.equal(wsConnections, 1);
   assert.equal(snoozeCommands[1].threadId, 'mcp:launch:sub-initial');
+
+  // 2b. A raw sidequest arriving live is renamed once and never snoozed, even when a stale update still
+  // carrying the raw title is delivered after the rename's echo.
+  const rawSq = makeThread({ id: 'mcp:launch:sq-raw', title: 'sidequest:probe look into it' });
+  snapshotThreads.push(rawSq);
+  const sendUpdate = thread =>
+    activeServerSocket.send(
+      JSON.stringify({
+        _tag: 'Chunk',
+        requestId: subRequestId,
+        values: [{ kind: 'thread.updated', sequence: 106, location: 'active', thread }],
+      }) + '\n',
+    );
+  sendUpdate({ ...rawSq });
+  await waitFor(() => renameCommands.length === 1 && rawSq.title === '◇ look into it');
+  sendUpdate({ ...rawSq, title: 'sidequest:probe look into it' });
+  await new Promise(r => setTimeout(r, 200));
+  assert.deepEqual(renameCommands.map(c => [c.threadId, c.title]), [['mcp:launch:sq-raw', '◇ look into it']]);
+  assert.ok(!snoozeCommands.some(c => c.threadId === 'mcp:launch:sq-raw'));
+  renameCommands.length = 0;
+
+  // 2c. A rejected rename of an idle thread (no further updates) is retried after the backoff.
+  const idleSq = makeThread({ id: 'mcp:launch:sq-idle', title: 'sidequest:idle quiet one' });
+  snapshotThreads.push(idleSq);
+  rejectNextRename = true;
+  sendUpdate({ ...idleSq });
+  await waitFor(() => idleSq.title === '◇ quiet one', 2500);
+  assert.deepEqual(renameCommands.map(c => c.threadId), ['mcp:launch:sq-idle']);
+  renameCommands.length = 0;
 
   // 3. Heartbeat Ping/Pong keeps the live connection healthy.
   await waitFor(() => pingCount >= 1);
