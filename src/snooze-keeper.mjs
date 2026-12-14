@@ -474,10 +474,10 @@ export function createSnoozeKeeper({
       for (const target of renames) {
         try {
           if (!(await isCoordLaunch(target))) continue;
-          // Re-read just before writing, so the race with a custom title spans one read and one write.
+          // Re-read just before writing to confirm the thread still qualifies with the same raw title.
           const fresh = await request(shellPath);
           const current = (fresh.threads ?? []).find(th => th?.id === target.threadId);
-          if (current?.title !== target.from) continue;
+          if (selectThreadsToRename([current])[0]?.from !== target.from) continue;
         } catch (err) {
           errors.push({ threadId: target.threadId, error: err?.message ?? String(err) });
           continue;
@@ -628,12 +628,11 @@ export function startSnoozeKeeper({
       };
 
       // One rename job per thread at a time: a coord lookup, then the write, or a wait before trying again.
-      // Updates that arrive meanwhile only refresh `latest`, so attempts never overlap or undo each other, and
-      // the job re-reads `latest` when it ends. `done` is the raw title already renamed (or given up on), so a
-      // stale update still carrying it never starts another write. Entries go when a thread leaves the shell.
+      // Jobs recheck the latest shell update after looking up ownership. A title change resets provenance
+      // retries, while `renamedFrom` suppresses stale echoes after a successful write.
       // shortcut: T3's thread.metadata.update has no expected-title check, so a title set between the latest
       // shell event and this write can be overwritten; upgrade when T3 adds one.
-      const renames = new Map(); // threadId -> { latest, busy, timer, done, missesFor, misses }
+      const renames = new Map();
       let closed = false;
       const forgetRename = threadId => {
         clearTimeout(renames.get(threadId)?.timer);
@@ -652,16 +651,16 @@ export function startSnoozeKeeper({
         const entry = renames.get(threadId);
         if (!entry || entry.busy || closed || stopped || socket.readyState !== WebSocket.OPEN) return;
         const [target] = selectThreadsToRename([entry.latest]);
-        if (!target || entry.done === target.from) return;
+        if (!target || entry.renamedFrom === target.from || entry.exhausted) return;
         const backoffKey = `rename:${threadId}`;
         const backoff = threadBackoff.get(backoffKey);
         if (backoff && backoff.untilMs > Date.now()) {
           waitThenRun(threadId, entry, backoff.untilMs - Date.now());
           return;
         }
-        // Returns the wait before the next attempt, or null to stop (the connection is gone).
+        // Returns the retry delay while the job and connection are still active.
         const failed = msg => {
-          if (closed || stopped || socket.readyState !== WebSocket.OPEN) return null;
+          if (closed || stopped || renames.get(threadId) !== entry || socket.readyState !== WebSocket.OPEN) return null;
           const prev = threadBackoff.get(backoffKey);
           threadBackoff.set(backoffKey, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
           if (prev?.lastMessage !== msg) logger.error(`[t3-snooze-keeper] failed to rename ${threadId}: ${msg}`);
@@ -678,25 +677,24 @@ export function startSnoozeKeeper({
               next = failed(`coord status: ${err?.message ?? String(err)}`);
               return;
             }
-            if (closed) return;
+            if (closed || stopped || renames.get(threadId) !== entry) return;
+            const [current] = selectThreadsToRename([entry.latest]);
+            if (current?.from !== target.from) return;
             if (!owned) {
               // coord claims a launch's key in the background, so the claim can trail the thread. Once the
               // rechecks run out, this title is given up on until it changes.
-              entry.misses = entry.missesFor === target.from ? entry.misses + 1 : 1;
-              entry.missesFor = target.from;
+              entry.misses += 1;
               if (entry.misses <= provenanceRetries) next = provenanceRetryMs * 2 ** (entry.misses - 1);
-              else entry.done = target.from;
+              else entry.exhausted = true;
               return;
             }
-            // The title changed while coord was asked: the job re-runs on the latest one instead.
-            if (entry.latest?.title !== target.from) return;
             try {
               await sendRpc('orchestration.dispatchCommand', renameCommand(target));
             } catch (err) {
               next = failed(err?.message ?? String(err));
               return;
             }
-            entry.done = target.from;
+            entry.renamedFrom = target.from;
             threadBackoff.delete(backoffKey);
             logger.error(`[t3-snooze-keeper] renamed ${threadId} (${target.from} -> ${target.title})`);
             await keeper.recordAudit(target, Date.now());
@@ -717,8 +715,13 @@ export function startSnoozeKeeper({
         for (const thread of threads) {
           if (!thread || typeof thread.id !== 'string') continue;
           const entry = renames.get(thread.id);
-          if (entry) entry.latest = thread;
-          else if (candidates.has(thread.id)) renames.set(thread.id, { latest: thread, busy: false, misses: 0 });
+          if (entry) {
+            if (entry.latest.title !== thread.title) {
+              entry.misses = 0;
+              entry.exhausted = false;
+            }
+            entry.latest = thread;
+          } else if (candidates.has(thread.id)) renames.set(thread.id, { latest: thread, busy: false, misses: 0 });
           else continue;
           runRename(thread.id);
         }
