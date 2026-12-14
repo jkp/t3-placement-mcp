@@ -85,6 +85,54 @@ export function selectThreadsToSnooze(
   return targets;
 }
 
+// coord launch keys (`sub:<init>/<scope> <what>` etc., no space after the colon) and the role glyph each
+// launched thread is renamed to; matches coord's `launch_key` parsing.
+const LAUNCH_KEY_RE = /^(main|sidequest|incident|sub):(\S+)(?:\s+(.*))?$/i;
+const ROLE_GLYPHS = { main: '◆', sidequest: '◇', incident: '⚠', sub: '↳' };
+
+/** The role-glyph title for a thread still titled with its raw coord launch key, or null. */
+export function roleTitleFor(rawTitle) {
+  const match = LAUNCH_KEY_RE.exec(typeof rawTitle === 'string' ? rawTitle.trim() : '');
+  if (!match) return null;
+  const kind = match[1].toLowerCase();
+  const key = match[2];
+  const what = (match[3] ?? '').trim();
+  if (kind === 'sub') {
+    const scope = key.slice(key.indexOf('/') + 1);
+    if (!key.includes('/') || !scope) return null;
+    return what ? `${ROLE_GLYPHS.sub} ${scope}: ${what}` : `${ROLE_GLYPHS.sub} ${scope}`;
+  }
+  return `${ROLE_GLYPHS[kind]} ${what || key}`;
+}
+
+/**
+ * Agent-launched top-level threads still titled with a raw coord launch key, with their role-glyph title.
+ * Unlike snoozing, renaming ignores snooze state and user messages: the raw key is never a wanted title.
+ */
+export function selectThreadsToRename(threads) {
+  if (!Array.isArray(threads)) return [];
+  const targets = [];
+  for (const thread of threads) {
+    if (!thread || typeof thread.id !== 'string' || !thread.id) continue;
+    if (thread.deletedAt != null || thread.archivedAt != null) continue;
+    if (thread.settledAt != null || thread.settledOverride === 'settled') continue;
+    if (isNestedChildThread(thread)) continue;
+    if (thread.createdBy !== 'agent') continue;
+    const title = roleTitleFor(thread.title);
+    if (title) targets.push({ threadId: thread.id, from: thread.title.trim(), title, reason: 'role_glyph_rename' });
+  }
+  return targets;
+}
+
+function renameCommand(target) {
+  return {
+    type: 'thread.metadata.update',
+    commandId: randomUUID(),
+    threadId: target.threadId,
+    title: target.title,
+  };
+}
+
 async function rpc(socket, id, tag, payload = {}, timeoutMs = 15000) {
   if (socket.readyState !== WebSocket.OPEN) {
     throw new Error(`T3 RPC socket not open (${tag})`);
@@ -269,12 +317,10 @@ export function createSnoozeKeeper({
     const targets = skipThreadIds
       ? allTargets.filter(t => !skipThreadIds.has(t.threadId))
       : allTargets;
-    if (targets.length === 0) {
-      return {
-        checked: Array.isArray(shell.threads) ? shell.threads.length : 0,
-        snoozed: [],
-        errors: [],
-      };
+    const renames = selectThreadsToRename(shell.threads);
+    const checked = Array.isArray(shell.threads) ? shell.threads.length : 0;
+    if (targets.length === 0 && renames.length === 0) {
+      return { checked, renamed: [], snoozed: [], errors: [] };
     }
 
     const ticket = await request('/api/auth/websocket-ticket/rpc', 'POST');
@@ -284,43 +330,42 @@ export function createSnoozeKeeper({
     wsUrl.searchParams.set('wsTicket', ticket.ticket);
 
     const socket = await openWebSocket(wsUrl, timeoutMs);
+    const renamed = [];
     const snoozed = [];
     const errors = [];
     try {
       let reqId = 0;
-      for (const target of targets) {
+      const dispatch = async (target, command, done) => {
         if (socket.readyState !== WebSocket.OPEN) {
           errors.push({ threadId: target.threadId, error: 'T3 WebSocket closed before dispatch' });
-          continue;
+          return;
         }
         try {
-          await rpc(
-            socket,
-            String(reqId++),
-            'orchestration.dispatchCommand',
-            {
-              type: 'thread.snooze',
-              commandId: randomUUID(),
-              threadId: target.threadId,
-              snoozedUntil: target.snoozedUntil,
-            },
-            timeoutMs,
-          );
-          snoozed.push(target);
+          await rpc(socket, String(reqId++), 'orchestration.dispatchCommand', command, timeoutMs);
+          done.push(target);
           await recordAudit(target, nowMs);
         } catch (err) {
           errors.push({ threadId: target.threadId, error: err?.message ?? String(err) });
         }
+      };
+      for (const target of renames) await dispatch(target, renameCommand(target), renamed);
+      for (const target of targets) {
+        await dispatch(
+          target,
+          {
+            type: 'thread.snooze',
+            commandId: randomUUID(),
+            threadId: target.threadId,
+            snoozedUntil: target.snoozedUntil,
+          },
+          snoozed,
+        );
       }
     } finally {
       socket.close();
     }
 
-    return {
-      checked: Array.isArray(shell.threads) ? shell.threads.length : 0,
-      snoozed,
-      errors,
-    };
+    return { checked, renamed, snoozed, errors };
   }
 
   return {
@@ -456,6 +501,44 @@ export function startSnoozeKeeper({
         });
       };
 
+      const renameInFlight = new Set();
+      const evaluateRenames = threads => {
+        if (stopped || socket.readyState !== WebSocket.OPEN) return;
+        const nowMs = Date.now();
+        for (const target of selectThreadsToRename(threads)) {
+          const { threadId } = target;
+          const backoffKey = `rename:${threadId}`;
+          const backoff = threadBackoff.get(backoffKey);
+          if (backoff && backoff.untilMs > nowMs) continue;
+          if (renameInFlight.has(threadId)) continue;
+          renameInFlight.add(threadId);
+          const work = (async () => {
+            try {
+              await sendRpc('orchestration.dispatchCommand', renameCommand(target));
+              threadBackoff.delete(backoffKey);
+              logger.error(`[t3-snooze-keeper] renamed ${threadId} (${target.from} -> ${target.title})`);
+              await keeper.recordAudit(target, Date.now());
+            } catch (err) {
+              if (stopped) return;
+              const msg = err?.message ?? String(err);
+              const isTransportDrop =
+                socket.readyState !== WebSocket.OPEN || /WebSocket|socket not open/i.test(msg);
+              if (!isTransportDrop) {
+                const prev = threadBackoff.get(backoffKey);
+                threadBackoff.set(backoffKey, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
+                if (prev?.lastMessage !== msg) {
+                  logger.error(`[t3-snooze-keeper] failed to rename ${threadId}: ${msg}`);
+                }
+              }
+            } finally {
+              renameInFlight.delete(threadId);
+            }
+          })();
+          activeDispatches.add(work);
+          void work.finally(() => activeDispatches.delete(work));
+        }
+      };
+
       const evaluateThreads = threads => {
         if (stopped || socket.readyState !== WebSocket.OPEN) return;
         const targets = selectThreadsToSnooze(threads, { snoozedUntil: keeper.snoozedUntil });
@@ -561,6 +644,7 @@ export function startSnoozeKeeper({
         if (item.kind === 'snapshot') {
           const threads = Array.isArray(item.snapshot?.threads) ? item.snapshot.threads : [];
           markStreamHealthy(threads.length);
+          evaluateRenames(threads);
           evaluateThreads(threads);
           return;
         }
@@ -572,8 +656,10 @@ export function startSnoozeKeeper({
             clearEchoTimer(thread.id);
             deferredCandidate.delete(thread.id);
             threadBackoff.delete(thread.id);
+            threadBackoff.delete(`rename:${thread.id}`);
             return;
           }
+          evaluateRenames([thread]);
           if (thread.snoozedUntil != null) {
             clearEchoTimer(thread.id);
             deferredCandidate.delete(thread.id);
@@ -589,6 +675,7 @@ export function startSnoozeKeeper({
           clearEchoTimer(item.threadId);
           deferredCandidate.delete(item.threadId);
           threadBackoff.delete(item.threadId);
+          threadBackoff.delete(`rename:${item.threadId}`);
         }
       };
 
