@@ -9,6 +9,7 @@ import {
   INDEFINITE_SNOOZE_UNTIL,
   createSnoozeKeeper,
   hasExactOperateScopes,
+  selectThreadsToRename,
   selectThreadsToSnooze,
   startSnoozeKeeper,
   validateLoopbackOrigin,
@@ -79,6 +80,44 @@ test('selectThreadsToSnooze targets unsnoozed untouched agent sub-coordinators o
   }
 });
 
+test('selectThreadsToRename turns raw coord launch keys into role-glyph titles and leaves everything else alone', () => {
+  const threads = [
+    makeThread({ id: 'sub', title: 'sub:dev-nodes/container-spike Prove per-dev T3 containers' }),
+    makeThread({ id: 'pool', title: 'sub:init/supertest@orchestra worker pool', snoozedUntil: INDEFINITE_SNOOZE_UNTIL }),
+    makeThread({ id: 'sub-bare', title: 'sub:init/verity' }),
+    makeThread({ id: 'sq', title: 'Sidequest:flaky-ci look into it', latestUserAuthoredMessageAt: '2026-12-10T09:50:00.000Z' }),
+    makeThread({ id: 'inc', title: 'incident:db-down Postgres is down' }),
+    makeThread({ id: 'main', title: 'main:wf-fixes Fix workflows' }),
+    makeThread({ id: 'main-bare', title: 'main:wf-fixes' }),
+    // Already named, plain, or not a key (space after the colon).
+    makeThread({ id: 'glyph', title: '↳ verity: Worker' }),
+    makeThread({ id: 'plain', title: 'Review PR' }),
+    makeThread({ id: 'spaced', title: 'Incident: Fix the build' }),
+    makeThread({ id: 'no-key', title: 'sidequest: ' }),
+    // Not ours to rename.
+    makeThread({ id: 'user-made', title: 'sub:init/x y', createdBy: 'user' }),
+    makeThread({ id: 'settled', title: 'sub:init/x y', settledAt: '2026-12-10T09:30:00.000Z' }),
+    makeThread({ id: 'archived', title: 'sub:init/x y', archivedAt: '2026-12-10T09:30:00.000Z' }),
+    makeThread({ id: 'thread:delegated-task:abc', title: 'sub:init/x y' }),
+  ];
+
+  assert.deepEqual(
+    selectThreadsToRename(threads).map(t => [t.threadId, t.title]),
+    [
+      ['sub', '↳ container-spike: Prove per-dev T3 containers'],
+      ['pool', '↳ supertest@orchestra: worker pool'],
+      ['sub-bare', '↳ verity'],
+      ['sq', '◇ look into it'],
+      ['inc', '⚠ Postgres is down'],
+      ['main', '◆ Fix workflows'],
+      ['main-bare', '◆ wf-fixes'],
+    ],
+  );
+  // A renamed thread is never selected again.
+  const renamed = selectThreadsToRename(threads).map(t => makeThread({ id: t.threadId, title: t.title }));
+  assert.deepEqual(selectThreadsToRename(renamed), []);
+});
+
 test('validateLoopbackOrigin rejects non-loopback hosts and hasExactOperateScopes enforces least privilege', () => {
   assert.equal(validateLoopbackOrigin('http://127.0.0.1:3773').hostname, '127.0.0.1');
   assert.equal(validateLoopbackOrigin('http://localhost:3773').hostname, 'localhost');
@@ -147,7 +186,8 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
         return;
       }
       const match = shellThreads.find(th => th.id === req.payload?.threadId);
-      if (match) match.snoozedUntil = req.payload.snoozedUntil;
+      if (match && req.payload.type === 'thread.snooze') match.snoozedUntil = req.payload.snoozedUntil;
+      if (match && req.payload.type === 'thread.metadata.update') match.title = req.payload.title;
       socket.send(
         JSON.stringify({ _tag: 'Exit', requestId: req.id, exit: { _tag: 'Success', value: { sequence: 42 } } }),
       );
@@ -219,6 +259,18 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
   assert.equal(r4.errors.length, 1);
   closeAfterFirst = false;
 
+  // A sub launched with its raw coord key is renamed to its ↳ title and snoozed in the same tick.
+  shellThreads = [makeThread({ id: 'mcp:launch:raw', title: 'sub:dev-nodes/spike Prove it' })];
+  dispatched.length = 0;
+  const r5 = await keeper.reconcileOnce({ nowMs: NOW + 17_000 });
+  assert.deepEqual(r5.errors, []);
+  assert.deepEqual(r5.renamed.map(r => [r.threadId, r.title]), [['mcp:launch:raw', '↳ spike: Prove it']]);
+  assert.deepEqual(r5.snoozed.map(s => s.threadId), ['mcp:launch:raw']);
+  assert.equal(shellThreads[0].title, '↳ spike: Prove it');
+  assert.equal(shellThreads[0].snoozedUntil, INDEFINITE_SNOOZE_UNTIL);
+  const r6 = await keeper.reconcileOnce({ nowMs: NOW + 18_000 });
+  assert.deepEqual([r6.renamed.length, r6.snoozed.length], [0, 0]);
+
   // Over-permissive session file permissions are rejected.
   await chmod(sessionFile, 0o644);
   await assert.rejects(() => keeper.reconcileOnce({ nowMs: NOW + 20_000 }), /0600/);
@@ -241,6 +293,7 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   let respondToPing = true;
   let interruptReceived = false;
   const snoozeCommands = [];
+  const renameCommands = [];
 
   let snapshotThreads = [
     makeThread({ id: 'mcp:launch:sub-initial', title: '↳ repo: Initial sub' }),
@@ -304,9 +357,14 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
           continue;
         }
         if (frame._tag === 'Request' && frame.tag === 'orchestration.dispatchCommand') {
-          snoozeCommands.push(frame.payload);
           const match = snapshotThreads.find(th => th.id === frame.payload.threadId);
-          if (match) match.snoozedUntil = frame.payload.snoozedUntil;
+          if (frame.payload.type === 'thread.metadata.update') {
+            renameCommands.push(frame.payload);
+            if (match) match.title = frame.payload.title;
+          } else {
+            snoozeCommands.push(frame.payload);
+            if (match) match.snoozedUntil = frame.payload.snoozedUntil;
+          }
           socket.send(
             JSON.stringify({
               _tag: 'Exit',
@@ -400,6 +458,12 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   activeServerSocket.close();
   await waitFor(() => wsConnections >= 2 && snoozeCommands.length === 3);
   assert.equal(snoozeCommands[2].threadId, 'mcp:launch:sub-after-drop');
+  // Its raw coord key title is replaced by the ↳ title, once.
+  await waitFor(() => renameCommands.length === 1);
+  assert.deepEqual(
+    [renameCommands[0].threadId, renameCommands[0].title],
+    ['mcp:launch:sub-after-drop', '↳ repo2: slice'],
+  );
 
   // 5. Transport drop mid-dispatch does NOT poison threadBackoff: reconnect immediately snoozes it.
   let dropNextDispatch = true;
