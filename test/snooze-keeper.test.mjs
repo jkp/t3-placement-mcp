@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   INDEFINITE_SNOOZE_UNTIL,
+  coordKeyId,
   coordOwnedKeys,
   createSnoozeKeeper,
   hasExactOperateScopes,
@@ -135,16 +136,20 @@ test('parseCoordStatusKeys reads the keys a thread owns from coord status output
     'thread: mcp:launch:abc',
     'delegated child: no',
     'keys:',
-    '  sidequest:Workflow-Fixes-1214 coord-ini-84519d3b4f186b96 sidequest: workflow-fixes-1214 — Fix things',
-    '  sub:init/verity coord-ini-1 sub: init/verity',
+    '  sidequest:workflow-fixes-1214 coord-ini-84519d3b4f186b96 sidequest: workflow-fixes-1214 — Fix things',
+    '  sub:init/verity coord-ini-7efa4bbcf62ae75f sub: init/verity',
     'bypass: off',
     'hooks: on',
   ].join('\n');
   assert.deepEqual([...parseCoordStatusKeys(out)], ['sidequest:workflow-fixes-1214', 'sub:init/verity']);
   assert.deepEqual([...parseCoordStatusKeys('thread: x\nkeys: none\nbypass: off\n')], []);
   // A key registered with a space is read whole, so it can't vouch for a title naming its first word.
-  const spaced = 'thread: x\nkeys:\n  main:build tools coord-ini-0a1b main: build tools\nbypass: off\n';
+  const spaced = 'thread: x\nkeys:\n  main:build tools coord-ini-b833797bef9b61f5 main: build tools\nbypass: off\n';
   assert.deepEqual([...parseCoordStatusKeys(spaced)], ['main:build tools']);
+  // A key that embeds a shorter key's bead id reads two ways, so it vouches for neither.
+  const tricky = 'main:build coord-ini-43e5c4790fb9fc4e follow-up';
+  const ambiguous = `thread: x\nkeys:\n  ${tricky} ${coordKeyId(tricky)} main: x\nbypass: off\n`;
+  assert.deepEqual([...parseCoordStatusKeys(ambiguous)], []);
   // A registry error is a failed lookup, never "owns nothing".
   assert.throws(() => parseCoordStatusKeys('thread: x\nkeys: dolt: connection refused\n'), /connection refused/);
   assert.throws(() => parseCoordStatusKeys('registry: T3CODE_THREAD_ID is not set\n'), /T3CODE_THREAD_ID/);
@@ -159,7 +164,7 @@ test('coordOwnedKeys runs coord status as the thread and fails on errors and han
     [
       '#!/bin/sh',
       'case "$T3CODE_THREAD_ID" in',
-      '  owner) printf "thread: owner\\nkeys:\\n  sub:init/verity coord-ini-1 sub: init/verity\\nbypass: off\\n" ;;',
+      '  owner) printf "thread: owner\\nkeys:\\n  sub:init/verity coord-ini-7efa4bbcf62ae75f sub: init/verity\\nbypass: off\\n" ;;',
       '  down) printf "thread: down\\nkeys: dolt unavailable\\n" ;;',
       "  hang) trap '' TERM; sleep 30 ;;",
       '  *) printf "thread: x\\nkeys: none\\n" ;;',
@@ -567,7 +572,8 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   const lateSq = makeThread({ id: 'mcp:launch:sq-late', title: 'sidequest:late arrives later' });
   const neverSq = makeThread({ id: 'mcp:launch:sq-never', title: 'sidequest:never not coord' });
   snapshotThreads.push(lateSq, neverSq);
-  sendUpdate({ ...lateSq });
+  // Repeated updates while a claim is pending don't spend the recheck budget.
+  for (let i = 0; i < 6; i += 1) sendUpdate({ ...lateSq });
   sendUpdate({ ...neverSq });
   await new Promise(r => setTimeout(r, 60));
   assert.deepEqual(renameCommands, []);
