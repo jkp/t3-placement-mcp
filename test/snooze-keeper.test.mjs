@@ -222,6 +222,10 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
       res.end(JSON.stringify({ ticket: 'snooze-ticket' }));
     } else if (req.url.startsWith('/api/orchestration/shell')) {
       res.end(JSON.stringify({ threads: shellThreads }));
+    } else if (req.url.startsWith('/api/orchestration/threads/')) {
+      const id = decodeURIComponent(req.url.split('/')[4]);
+      const thread = shellThreads.find(th => th.id === id);
+      res.end(JSON.stringify({ projection: { thread } }));
     } else {
       res.writeHead(404);
       res.end('{}');
@@ -386,6 +390,9 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   const snoozeCommands = [];
   const renameCommands = [];
   let rejectNextRename = false;
+  let renameReads = 0;
+  let afterRenameRead;
+  let holdRenameReads;
 
   let snapshotThreads = [
     makeThread({ id: 'mcp:launch:sub-initial', title: '↳ repo: Initial sub' }),
@@ -400,12 +407,24 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
       res.end(JSON.stringify({ ticket: 'stream-ticket' }));
     } else if (req.url.startsWith('/api/orchestration/shell')) {
       httpShellCalls += 1;
-      res.end(JSON.stringify({ threads: snapshotThreads }));
+      respondToRenameRead(res, { threads: snapshotThreads });
+    } else if (req.url.startsWith('/api/orchestration/threads/')) {
+      const id = decodeURIComponent(req.url.split('/')[4]);
+      const thread = snapshotThreads.find(th => th.id === id);
+      if (!thread) res.statusCode = 404;
+      respondToRenameRead(res, { projection: { thread } });
     } else {
       res.writeHead(404);
       res.end('{}');
     }
   });
+  function respondToRenameRead(res, body) {
+    const payload = JSON.stringify(body);
+    renameReads += 1;
+    afterRenameRead?.();
+    if (holdRenameReads) void holdRenameReads.then(() => res.end(payload));
+    else res.end(payload);
+  }
 
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
@@ -643,10 +662,10 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     await waitFor(() => lookups.has(thread.id));
 
     snapshotThreads = snapshotThreads.filter(th => th.id !== thread.id);
-    const beforeRead = httpShellCalls;
+    const beforeRead = renameReads;
     lookup.resolve(new Set(['sidequest:buffered']));
     const renamed = () => renameCommands.some(c => c.threadId === thread.id);
-    await waitFor(() => httpShellCalls > beforeRead || renamed());
+    await waitFor(() => renameReads > beforeRead || renamed());
     const beforePing = pingCount;
     await waitFor(() => pingCount > beforePing);
     assert.equal(renamed(), false);
@@ -684,6 +703,72 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   });
   renameCommands.length = 0;
 
+  for (const sendRevision of [true, false]) {
+    await t.test(`rechecks ownership after a title round trip ${sendRevision ? 'coalesced by' : 'deduplicated from'} the stream`, async () => {
+      const thread = makeThread({
+        id: `mcp:launch:sq-round-trip-${sendRevision}`,
+        title: 'sidequest:round-trip check the queue',
+        updatedAt: new Date(NOW).toISOString(),
+      });
+      const stale = Promise.withResolvers();
+      const current = Promise.withResolvers();
+      snapshotThreads.push(thread);
+      pendingLookups.set(thread.id, stale.promise);
+      sendUpdate(thread);
+      const renamed = () => renameCommands.some(c => c.threadId === thread.id);
+      try {
+        await waitFor(() => lookups.has(thread.id));
+        thread.updatedAt = new Date(NOW + 50).toISOString();
+        if (sendRevision) {
+          const beforeUpdate = ackCount;
+          sendUpdate(thread);
+          await waitFor(() => ackCount > beforeUpdate);
+        }
+        pendingLookups.set(thread.id, current.promise);
+        stale.resolve(new Set(['sidequest:round-trip']));
+        await waitFor(() => lookups.get(thread.id) === 2 || renamed());
+        assert.equal(renamed(), false);
+        current.resolve(new Set(['sidequest:round-trip']));
+        await waitFor(renamed);
+      } finally {
+        stale.resolve(new Set());
+        current.resolve(new Set());
+        pendingLookups.delete(thread.id);
+        snapshotThreads = snapshotThreads.filter(th => th !== thread);
+        sendStreamItem({ kind: 'thread.removed', sequence: 107, threadId: thread.id });
+      }
+    });
+  }
+  renameCommands.length = 0;
+
+  await t.test('rechecks a transient fresh title when the stream deduplicates the return to raw', async () => {
+    const rawTitle = 'sidequest:transient check the queue';
+    const thread = makeThread({
+      id: 'mcp:launch:sq-transient',
+      title: rawTitle,
+      updatedAt: new Date(NOW).toISOString(),
+    });
+    claimed.set(thread.id, 'sidequest:transient');
+    snapshotThreads.push(thread);
+    sendUpdate(thread);
+    thread.title = 'Check the queue';
+    thread.updatedAt = new Date(NOW + 50).toISOString();
+    afterRenameRead = () => {
+      thread.title = rawTitle;
+      thread.updatedAt = new Date(NOW + 100).toISOString();
+      afterRenameRead = undefined;
+    };
+    try {
+      await waitFor(() => thread.title === '◇ check the queue');
+      assert.deepEqual(renameCommands.filter(c => c.threadId === thread.id).map(c => c.title), ['◇ check the queue']);
+    } finally {
+      afterRenameRead = undefined;
+      snapshotThreads = snapshotThreads.filter(th => th !== thread);
+      sendStreamItem({ kind: 'thread.removed', sequence: 107, threadId: thread.id });
+    }
+  });
+  renameCommands.length = 0;
+
   await t.test('retries an exhausted coord lookup when the raw title returns', async () => {
     const exhaustedLookups = provenanceRetries + 1;
     await waitFor(() => lookups.get(neverSq.id) >= exhaustedLookups);
@@ -718,6 +803,62 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     [renameCommands[0].threadId, renameCommands[0].title],
     ['mcp:launch:sub-after-drop', '↳ repo2: slice'],
   );
+  renameCommands.length = 0;
+
+  await t.test('bounds concurrent rename lookups and reads on reconnect, using per-thread reads', async () => {
+    const batch = Array.from({ length: 7 }, (_, i) =>
+      makeThread({ id: `mcp:launch:sq-batch-${i}`, title: `sidequest:batch item ${i}` }));
+    const ownership = Promise.withResolvers();
+    const reads = Promise.withResolvers();
+    holdRenameReads = reads.promise;
+    for (const thread of batch) pendingLookups.set(thread.id, ownership.promise);
+    snapshotThreads.push(...batch);
+    const started = () => batch.filter(th => lookups.has(th.id)).length;
+    const allRenamed = () => batch.every(th => th.title.startsWith('◇'));
+    const beforeReads = renameReads;
+    const beforeShellReads = httpShellCalls;
+    activeServerSocket.close();
+    try {
+      await waitFor(() => started() >= 4);
+      assert.equal(started(), 4);
+      ownership.resolve(new Set(['sidequest:batch']));
+      await waitFor(() => renameReads >= beforeReads + 4);
+      assert.equal(started(), 4, 'blocked HTTP reads still occupy rename slots');
+      reads.resolve();
+      await waitFor(allRenamed);
+      assert.equal(httpShellCalls, beforeShellReads);
+    } finally {
+      ownership.resolve(new Set(['sidequest:batch']));
+      reads.resolve();
+      holdRenameReads = undefined;
+      await waitFor(allRenamed);
+      snapshotThreads = snapshotThreads.filter(th => !batch.includes(th));
+    }
+  });
+  renameCommands.length = 0;
+
+  await t.test('suppresses stale rename echoes until a new snapshot drops the thread', async () => {
+    const rawTitle = 'sidequest:snapshot check the queue';
+    const thread = makeThread({ id: 'mcp:launch:sq-snapshot', title: rawTitle });
+    claimed.set(thread.id, 'sidequest:snapshot');
+    snapshotThreads.push(thread);
+    sendUpdate(thread);
+    await waitFor(() => thread.title === '◇ check the queue');
+    const beforeEcho = ackCount;
+    sendUpdate({ ...thread, title: rawTitle });
+    await waitFor(() => ackCount > beforeEcho);
+    assert.equal(lookups.get(thread.id), 1);
+
+    snapshotThreads = snapshotThreads.filter(th => th !== thread);
+    const beforeSnapshot = ackCount;
+    sendStreamItem({ kind: 'snapshot', snapshot: { threads: snapshotThreads } });
+    await waitFor(() => ackCount > beforeSnapshot);
+    thread.title = rawTitle;
+    snapshotThreads.push(thread);
+    sendUpdate(thread);
+    await waitFor(() => thread.title === '◇ check the queue');
+    assert.equal(lookups.get(thread.id), 2);
+  });
   renameCommands.length = 0;
 
   await t.test('keeps rename backoff across a project enrichment snapshot and reconnect', async () => {
