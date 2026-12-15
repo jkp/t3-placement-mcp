@@ -252,7 +252,10 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
         return;
       }
       const match = shellThreads.find(th => th.id === req.payload?.threadId);
-      if (match && req.payload.type === 'thread.snooze') match.snoozedUntil = req.payload.snoozedUntil;
+      if (match && req.payload.type === 'thread.snooze') {
+        match.snoozedUntil = req.payload.snoozedUntil;
+        match.updatedAt = new Date(NOW + 1).toISOString();
+      }
       if (match && req.payload.type === 'thread.metadata.update') match.title = req.payload.title;
       socket.send(
         JSON.stringify({ _tag: 'Exit', requestId: req.id, exit: { _tag: 'Success', value: { sequence: 42 } } }),
@@ -291,7 +294,11 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
     lookups.add(id);
     return owned.get(id) ?? new Set();
   };
-  const keeper = createSnoozeKeeper({ baseDir: root, sessionFile, logFile, timeoutMs: 2000, ownedKeys });
+  const logs = [];
+  const keeper = createSnoozeKeeper({
+    baseDir: root, sessionFile, logFile, timeoutMs: 2000, ownedKeys,
+    logger: { error: msg => logs.push(msg) },
+  });
 
   // First tick snoozes only the sub-coordinator (never the ◇ side quest) and writes 1 audit line.
   const r1 = await keeper.reconcileOnce({ nowMs: NOW });
@@ -364,6 +371,33 @@ test('createSnoozeKeeper.reconcileOnce dispatches thread.snooze for subs only, s
     const result = await reconciliation;
     assert.deepEqual(result.errors, []);
     assert.deepEqual(dispatched.filter(req => req.payload.type === 'thread.metadata.update'), []);
+  });
+
+  await t.test('skips a one-shot rename after a title round trip during the coord lookup', async () => {
+    const key = 'sub:review/round-trip';
+    const rawTitle = `${key} check the queue`;
+    const thread = makeThread({
+      id: 'mcp:launch:round-trip', title: rawTitle, updatedAt: new Date(NOW).toISOString(),
+    });
+    const stale = Promise.withResolvers();
+    shellThreads = [thread];
+    dispatched.length = 0;
+    owned.set(thread.id, stale.promise);
+
+    const reconciliation = keeper.reconcileOnce({ nowMs: NOW + 19_500 });
+    await waitFor(() => lookups.has(thread.id));
+    thread.title = 'Check the queue';
+    thread.updatedAt = new Date(NOW + 2).toISOString();
+    owned.delete(thread.id);
+    thread.title = rawTitle;
+    thread.updatedAt = new Date(NOW + 3).toISOString();
+    stale.resolve(new Set([key]));
+
+    const result = await reconciliation;
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(dispatched.map(req => req.payload.type), ['thread.snooze']);
+    assert.equal(thread.title, rawTitle);
+    assert.ok(logs.some(msg => msg.includes(thread.id) && /revision changed/i.test(msg)));
   });
 
   // Over-permissive session file permissions are rejected.
@@ -739,6 +773,48 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
       }
     });
   }
+  renameCommands.length = 0;
+
+  await t.test('renames once output stops changing the revision during owned lookups', async () => {
+    const thread = makeThread({
+      id: 'mcp:launch:sq-busy', title: 'sidequest:busy check the queue', updatedAt: new Date(NOW).toISOString(),
+    });
+    const owned = new Set(['sidequest:busy']);
+    let lookup = Promise.withResolvers();
+    snapshotThreads.push(thread);
+    pendingLookups.set(thread.id, lookup.promise);
+    sendUpdate(thread);
+
+    const renames = () => renameCommands.filter(c => c.threadId === thread.id);
+    // Exercise more discards than the miss budget for both stream and fresh-read revision changes.
+    const discardsPerSource = provenanceRetries + 1;
+    try {
+      for (let i = 1; i <= 2 * discardsPerSource; i += 1) {
+        await waitFor(() => lookups.get(thread.id) >= i || renames().length > 0);
+        assert.deepEqual(renames(), []);
+        thread.updatedAt = new Date(NOW + i).toISOString();
+        if (i <= discardsPerSource) {
+          const beforeUpdate = ackCount;
+          sendUpdate(thread);
+          await waitFor(() => ackCount > beforeUpdate);
+        }
+        const next = Promise.withResolvers();
+        pendingLookups.set(thread.id, next.promise);
+        lookup.resolve(owned);
+        lookup = next;
+      }
+      await waitFor(() => lookups.get(thread.id) > 2 * discardsPerSource || renames().length > 0);
+      assert.deepEqual(renames(), []);
+      lookup.resolve(owned);
+      await waitFor(() => thread.title === '◇ check the queue');
+      assert.deepEqual(renames().map(c => c.title), ['◇ check the queue']);
+    } finally {
+      lookup.resolve(new Set());
+      pendingLookups.delete(thread.id);
+      snapshotThreads = snapshotThreads.filter(th => th !== thread);
+      sendStreamItem({ kind: 'thread.removed', sequence: 107, threadId: thread.id });
+    }
+  });
   renameCommands.length = 0;
 
   await t.test('rechecks a transient fresh title when the stream deduplicates the return to raw', async () => {
