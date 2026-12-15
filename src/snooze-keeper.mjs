@@ -357,6 +357,7 @@ export function createSnoozeKeeper({
   timeoutMs = 15000,
   origin: explicitOrigin = null,
   ownedKeys = threadId => coordOwnedKeys(threadId, { coordBin: defaultCoordBin() }),
+  logger = console,
 } = {}) {
   let verifiedKey = null;
 
@@ -487,9 +488,15 @@ export function createSnoozeKeeper({
       }
       for (const target of renames) {
         try {
+          // Snoozing advances updatedAt, so take the baseline after those writes.
+          const baseline = await readRenameThread(request, target.threadId);
+          if (selectThreadsToRename([baseline])[0]?.from !== target.from) continue;
           if (!(await isCoordLaunch(target))) continue;
-          // Re-read just before writing to confirm the thread still qualifies with the same raw title.
           const current = await readRenameThread(request, target.threadId);
+          if (current && current.updatedAt !== baseline.updatedAt) {
+            logger.error(`[t3-snooze-keeper] skipped rename for ${target.threadId} because its revision changed during ownership lookup`);
+            continue;
+          }
           if (selectThreadsToRename([current])[0]?.from !== target.from) continue;
         } catch (err) {
           errors.push({ threadId: target.threadId, error: err?.message ?? String(err) });
@@ -701,16 +708,12 @@ export function startSnoozeKeeper({
         entry.busy = true;
         activeRenames += 1;
         void (async () => {
-          let next = 0;
-          const retryOwnership = () => {
-            entry.misses += 1;
-            if (entry.misses <= provenanceRetries) next = provenanceRetryMs * 2 ** (entry.misses - 1);
-            else exhaustedFrom.set(threadId, target.from);
-          };
+          let next = null;
           const observationChanged = () => {
             if (!jobIsCurrent() || entry.generation !== generation) return true;
             if (!entry.revisionChanged) return false;
-            retryOwnership();
+            // Agent output also advances updatedAt, so use the backoff without spending an ownership miss.
+            next = provenanceRetryMs;
             return true;
           };
           const failed = msg => {
@@ -731,7 +734,9 @@ export function startSnoozeKeeper({
             if (observationChanged()) return;
             if (!owned) {
               // coord claims a launch's key in the background, so the claim can trail the thread.
-              retryOwnership();
+              entry.misses += 1;
+              if (entry.misses <= provenanceRetries) next = provenanceRetryMs * 2 ** (entry.misses - 1);
+              else exhaustedFrom.set(threadId, target.from);
               return;
             }
             try {
@@ -749,7 +754,7 @@ export function startSnoozeKeeper({
               if (current.updatedAt !== updatedAt) {
                 // Use the fresh revision even when the shell stream never delivers it.
                 entry.updatedAt = current.updatedAt;
-                retryOwnership();
+                next = provenanceRetryMs;
                 return;
               }
               // shortcut: state can change after this read, until metadata.update supports compare-and-set.
@@ -767,7 +772,7 @@ export function startSnoozeKeeper({
           } finally {
             entry.busy = false;
             if (jobIsCurrent()) {
-              if (next > 0) waitThenRun(threadId, entry, next);
+              if (next !== null) waitThenRun(threadId, entry, next);
               else queueRename(threadId, entry);
             }
             activeRenames -= 1;
