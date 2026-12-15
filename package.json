@@ -11,7 +11,8 @@
     "start": "node src/server.mjs",
     "start:http": "node src/http-server.mjs",
     "start:snooze-keeper": "node src/snooze-keeper.mjs",
-    "choose": "node src/cli.mjs"
+    "choose": "node src/cli.mjs",
+    "register-node": "node scripts/register-node.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.4.0",
