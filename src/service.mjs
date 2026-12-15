@@ -36,7 +36,11 @@ const workloadEstimateSchema = z.object({
 });
 
 const configSchema = z.object({
-  preferencesFile: z.string().min(1),
+  preferencesFile: z.string().min(1).optional(),
+  loadBalancing: z.object({
+    enabled: z.boolean(),
+    weights: z.record(z.string(), z.number().int().min(0).max(100)),
+  }).optional().describe('Used when preferencesFile is absent: a headless worker has no desktop client-settings.json'),
   localEnvironmentId: z.string().min(1),
   reservationsFile: z.string().min(1).nullable().optional(),
   decisionsLogFile: z.string().min(1).nullable().optional(),
@@ -74,7 +78,7 @@ const configSchema = z.object({
     baseDir: z.string().optional(),
     t3TimeoutMs: z.number().int().positive().optional(),
   })).min(1),
-});
+}).refine(c => c.preferencesFile || c.loadBalancing, 'Set preferencesFile or loadBalancing');
 
 const preferencesSchema = z.object({
   loadBalancingEnabled: z.boolean(),
@@ -213,6 +217,9 @@ function resolveConfigPath(configPath) {
 
 async function loadConfigAndPrefs(resolvedConfigPath) {
   const config = configSchema.parse(JSON.parse(await readFile(resolvedConfigPath, 'utf8')));
+  if (!config.preferencesFile) {
+    return { config, preferences: { loadBalancingEnabled: config.loadBalancing.enabled, loadBalancingWeights: config.loadBalancing.weights } };
+  }
   let preferences;
   try {
     preferences = preferencesSchema.parse(JSON.parse(await readFile(config.preferencesFile, 'utf8')));

@@ -197,3 +197,15 @@ test('end-to-end: host without nicelyStatusUrl never uses stale cached T3 resour
   assert.equal(second.status, 'selected');
   assert.ok(second.candidates[0].resources.sampledAt >= first.candidates[0].resources.sampledAt);
 });
+
+test('a worker with no desktop client-settings places from weights inline in its config', async t => {
+  const { choose } = await import('../src/service.mjs');
+  const f = await fixture(t);
+  const config = JSON.parse(await readFile(f.configPath, 'utf8'));
+  delete config.preferencesFile;
+  const args = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
+  await writeFile(f.configPath, JSON.stringify({ ...config, loadBalancing: { enabled: true, weights: {} } }));
+  assert.equal((await choose(args, f.configPath)).target.environmentId, 'local');
+  await writeFile(f.configPath, JSON.stringify({ ...config, loadBalancing: { enabled: true, weights: { local: 0 } } }));
+  assert.equal((await choose(args, f.configPath)).status, 'unavailable');
+});
