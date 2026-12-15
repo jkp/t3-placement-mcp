@@ -550,7 +550,7 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     JSON.stringify({
       token: 'snooze-token',
       scopes: ['orchestration:read', 'orchestration:operate'],
-      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
     }),
     { mode: 0o600 },
   );
@@ -817,6 +817,47 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   });
   renameCommands.length = 0;
 
+  await t.test('logs and backs off a failed coord lookup when the shell revision changes', async () => {
+    const thread = makeThread({
+      id: 'mcp:launch:sq-status-error',
+      title: 'sidequest:status-error check the queue',
+      updatedAt: new Date(NOW).toISOString(),
+    });
+    const lookup = Promise.withResolvers();
+    const error = new Error('registry unavailable during output');
+    snapshotThreads.push(thread);
+    pendingLookups.set(thread.id, lookup.promise);
+    sendUpdate(thread);
+    try {
+      await waitFor(() => lookups.has(thread.id));
+      const beforeRevision = ackCount;
+      thread.updatedAt = new Date(NOW + 1).toISOString();
+      sendUpdate(thread);
+      await waitFor(() => ackCount > beforeRevision);
+
+      claimed.set(thread.id, 'sidequest:status-error');
+      pendingLookups.delete(thread.id);
+      lookup.reject(error);
+
+      const beforeNextUpdate = ackCount;
+      thread.updatedAt = new Date(NOW + 2).toISOString();
+      sendUpdate(thread);
+      await waitFor(() => ackCount > beforeNextUpdate);
+      assert.equal(logs.filter(msg => msg.includes(thread.id) && msg.includes(error.message)).length, 1);
+      await new Promise(r => setTimeout(r, 100));
+      assert.equal(lookups.get(thread.id), 1);
+      await waitFor(() => thread.title === '◇ check the queue');
+      assert.equal(lookups.get(thread.id), 2);
+    } finally {
+      lookup.resolve(new Set());
+      pendingLookups.delete(thread.id);
+      claimed.delete(thread.id);
+      snapshotThreads = snapshotThreads.filter(th => th !== thread);
+      sendStreamItem({ kind: 'thread.removed', sequence: 107, threadId: thread.id });
+    }
+  });
+  renameCommands.length = 0;
+
   await t.test('rechecks a transient fresh title when the stream deduplicates the return to raw', async () => {
     const rawTitle = 'sidequest:transient check the queue';
     const thread = makeThread({
@@ -862,6 +903,52 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     assert.deepEqual(renameCommands.filter(c => c.threadId === neverSq.id).map(c => c.title), ['◇ not coord']);
   });
   claimed.delete(neverSq.id);
+  renameCommands.length = 0;
+
+  await t.test('logs exhausted ownership once and probes again only on an update after the cooldown', async t => {
+    const rawTitle = 'sidequest:registry-cache check the queue';
+    const thread = makeThread({ id: 'mcp:launch:sq-registry-cache', title: rawTitle });
+    const wallNow = Date.now;
+    let elapsedMs = 0;
+    t.mock.method(Date, 'now', () => wallNow() + elapsedMs);
+    const updateRevision = async () => {
+      const beforeUpdate = ackCount;
+      thread.updatedAt = new Date(Date.now()).toISOString();
+      sendUpdate(thread);
+      await waitFor(() => ackCount > beforeUpdate);
+    };
+    const diagnostics = () => logs.filter(msg => msg.includes(thread.id) && msg.includes(rawTitle));
+    const initialLookups = provenanceRetries + 1;
+    snapshotThreads.push(thread);
+    try {
+      await updateRevision();
+      await waitFor(() => lookups.get(thread.id) === initialLookups);
+      elapsedMs = 9 * 60_000;
+      await updateRevision();
+      assert.equal(lookups.get(thread.id), initialLookups);
+
+      elapsedMs += 2 * 60_000;
+      await new Promise(r => setTimeout(r, 100));
+      assert.equal(lookups.get(thread.id), initialLookups, 'an idle thread does not probe');
+      await updateRevision();
+      assert.equal(lookups.get(thread.id), initialLookups + 1);
+      await updateRevision();
+      await new Promise(r => setTimeout(r, 100));
+      assert.equal(lookups.get(thread.id), initialLookups + 1);
+      assert.equal(thread.title, rawTitle);
+      assert.equal(diagnostics().length, 1);
+
+      claimed.set(thread.id, 'sidequest:registry-cache');
+      elapsedMs += 11 * 60_000;
+      await updateRevision();
+      await waitFor(() => thread.title === '◇ check the queue');
+      assert.equal(lookups.get(thread.id), initialLookups + 2);
+    } finally {
+      claimed.delete(thread.id);
+      snapshotThreads = snapshotThreads.filter(th => th !== thread);
+      sendStreamItem({ kind: 'thread.removed', sequence: 107, threadId: thread.id });
+    }
+  });
   renameCommands.length = 0;
 
   // 3. Heartbeat Ping/Pong keeps the live connection healthy.
