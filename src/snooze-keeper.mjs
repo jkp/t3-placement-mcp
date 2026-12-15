@@ -14,6 +14,7 @@ const SUB_TITLE_RE = /^(?:↳(?:\s|$)|sub:)/i;
 const AUTH_ERROR_RE = /unauth|forbidden|invalid session|expired|401|403/i;
 const SHELL_PATH = '/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true';
 const MAX_CONCURRENT_RENAMES = 4;
+const PROVENANCE_COOLDOWN_MS = 10 * 60_000;
 
 export function validateLoopbackOrigin(rawOrigin) {
   const origin = new URL(rawOrigin);
@@ -650,7 +651,7 @@ export function startSnoozeKeeper({
         });
       };
 
-      // Keep only active jobs and the titles needed to suppress echoes or exhausted retries.
+      // Keep only active jobs and the state needed to suppress echoes or pace exhausted retries.
       const renames = new Map();
       const queuedRenames = new Set();
       const renamedFrom = new Map();
@@ -668,7 +669,7 @@ export function startSnoozeKeeper({
       };
       const queueRename = (threadId, entry) => {
         const { target } = entry;
-        if (!target || renamedFrom.get(threadId) === target.from || exhaustedFrom.get(threadId) === target.from) {
+        if (!target || renamedFrom.get(threadId) === target.from) {
           finishRename(threadId);
         } else {
           queuedRenames.add(threadId);
@@ -695,6 +696,7 @@ export function startSnoozeKeeper({
       const runRename = threadId => {
         const entry = renames.get(threadId);
         const { target, generation, updatedAt } = entry;
+        const exhausted = exhaustedFrom.get(threadId);
         const backoffKey = `rename:${threadId}`;
         const backoff = threadBackoff.get(backoffKey);
         if (backoff && backoff.untilMs > Date.now()) {
@@ -717,7 +719,7 @@ export function startSnoozeKeeper({
             return true;
           };
           const failed = msg => {
-            if (observationChanged()) return;
+            if (!jobIsCurrent() || entry.generation !== generation) return;
             const prev = threadBackoff.get(backoffKey);
             threadBackoff.set(backoffKey, { untilMs: Date.now() + errorBackoffMs, lastMessage: msg });
             if (prev?.lastMessage !== msg) logger.error(`[t3-snooze-keeper] failed to rename ${threadId}: ${msg}`);
@@ -733,10 +735,15 @@ export function startSnoozeKeeper({
             }
             if (observationChanged()) return;
             if (!owned) {
+              if (exhausted) return;
               // coord claims a launch's key in the background, so the claim can trail the thread.
               entry.misses += 1;
               if (entry.misses <= provenanceRetries) next = provenanceRetryMs * 2 ** (entry.misses - 1);
-              else exhaustedFrom.set(threadId, target.from);
+              else {
+                exhaustedFrom.set(threadId, { from: target.from, untilMs: Date.now() + PROVENANCE_COOLDOWN_MS });
+                logger.error(`[t3-snooze-keeper] ownership retries exhausted for ${threadId} (${target.from})`);
+                finishRename(threadId);
+              }
               return;
             }
             try {
@@ -772,7 +779,11 @@ export function startSnoozeKeeper({
           } finally {
             entry.busy = false;
             if (jobIsCurrent()) {
-              if (next !== null) waitThenRun(threadId, entry, next);
+              if (exhausted && exhaustedFrom.get(threadId) === exhausted) {
+                // Probes after exhaustion get one attempt per cooldown, even on a stale observation or error.
+                exhausted.untilMs = Date.now() + PROVENANCE_COOLDOWN_MS;
+                finishRename(threadId);
+              } else if (next !== null) waitThenRun(threadId, entry, next);
               else queueRename(threadId, entry);
             }
             activeRenames -= 1;
@@ -790,7 +801,9 @@ export function startSnoozeKeeper({
           if (!thread || typeof thread.id !== 'string') continue;
           const { id, updatedAt } = thread;
           const target = candidates.get(id);
-          if (exhaustedFrom.get(id) !== thread.title) exhaustedFrom.delete(id);
+          const exhausted = exhaustedFrom.get(id);
+          const coolingDown = exhausted && exhausted.from === thread.title && exhausted.untilMs > Date.now();
+          if (exhausted && exhausted.from !== thread.title) exhaustedFrom.delete(id);
           let entry = renames.get(id);
           if (entry) {
             if (entry.target?.from !== target?.from) {
@@ -801,7 +814,7 @@ export function startSnoozeKeeper({
             entry.target = target;
             if (entry.updatedAt !== updatedAt) entry.revisionChanged = true;
             entry.updatedAt = updatedAt;
-          } else if (target && renamedFrom.get(id) !== target.from && exhaustedFrom.get(id) !== target.from) {
+          } else if (target && renamedFrom.get(id) !== target.from && !coolingDown) {
             entry = { target, updatedAt, generation: 0, busy: false, misses: 0 };
             renames.set(id, entry);
           } else continue;
