@@ -199,6 +199,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     const pending = pendingMap.get(host.environmentId) ?? { cpus: 0, memMb: 0, count: 0 };
 
     let reason = host.error;
+    if (!reason && host.reachableFrom && host.environmentId !== senderId && !host.reachableFrom.includes(senderId)) reason = 'host not reachable from sender';
     if (!reason && hostAffinity === 'local' && host.environmentId !== senderId) reason = 'host affinity restricted to local host';
     if (!reason && weight === 0) reason = 'manual-only weight';
     if (!reason && !project) reason = projects.length > 1 ? 'ambiguous project matches' : 'repository not registered';

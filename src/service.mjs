@@ -70,6 +70,7 @@ const configSchema = z.object({
     t3Origin: z.string().url().optional(),
     nicelyStatusUrl: z.string().url().optional(),
     sessionFile: z.string().min(1),
+    reachableFrom: z.array(z.string().min(1)).optional().describe('Sender environment IDs with a T3 link to this host; omit when every sender can reach it'),
     baseDir: z.string().optional(),
     t3TimeoutMs: z.number().int().positive().optional(),
   })).min(1),
@@ -272,7 +273,7 @@ export async function choose(input, configPath) {
   }));
 
   // Phase 2: fetch live nicely telemetry after T3 eligibility so a slow/offline peer never ages out a healthy peer's reading.
-  const hosts = await Promise.all(t3Entries.map(async ({ host, entry, eligibilityTtlMs, skipNicely }) => {
+  const collected = await Promise.all(t3Entries.map(async ({ host, entry, eligibilityTtlMs, skipNicely }) => {
     if (skipNicely || !host.nicelyStatusUrl) return entry;
     try {
       const status = await fetchNicelyStatus(host.nicelyStatusUrl);
@@ -295,6 +296,7 @@ export async function choose(input, configPath) {
       return hostEntry;
     }
   }));
+  const hosts = collected.map((entry, i) => ({ ...entry, reachableFrom: config.hosts[i].reachableFrom }));
 
   const workload = input.workload ?? (input.isolation === 'worktree' ? 'build' : 'light');
   const estimates = {
