@@ -43,6 +43,14 @@ test('missing project, model, disabled project provider, stale readings and erro
   }
 });
 
+test('remote worktree selects a healthy remote host without any sender capability flag', () => {
+  const result = choosePlacement({ ...input, isolation: 'worktree' }, prefs, [host('local', .99), host('remote', 0)], 'local', 1000);
+  assert.equal(result.status, 'selected', result.candidates.find(c => c.environmentId === 'remote')?.reason);
+  assert.equal(result.target?.environmentId, 'remote');
+  assert.equal(result.isolation, 'worktree');
+  assert.equal(result.dispatchVia, 'delegate_task');
+});
+
 test('remote worktree isolation is refused on this T3 build rather than silently sharing', () => {
   assert.equal(choosePlacement({ ...input, isolation: 'worktree' }, prefs, [host('remote', 0)], 'local', 1000).status, 'unavailable');
 });
