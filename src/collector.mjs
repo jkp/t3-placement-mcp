@@ -85,7 +85,6 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
     ]);
     return {
       environmentId: config.environment.environmentId,
-      remoteDelegatedWorktrees: config.environment.capabilities?.remoteDelegatedWorktrees === true,
       label: config.hostname,
       serverVersion: serverVersion ?? config.serverVersion ?? null,
       resources,

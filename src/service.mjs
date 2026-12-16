@@ -12,11 +12,11 @@ export const inputSchema = z.object({
   repository: z.string().min(1).describe('Exact T3 repository canonical key, e.g. github.com/supertest-ai/supertest'),
   providerInstanceId: z.string().min(1),
   model: z.string().min(1),
-  isolation: z.enum(['shared', 'worktree']).describe('worktree requires the sending T3 server to advertise remote isolated delegation unless dispatchMode is sub_coordinator; shared uses an existing checkout'),
+  isolation: z.enum(['shared', 'worktree']).describe('worktree is delegated natively by T3 to the selected host; shared uses an existing checkout'),
   senderEnvironmentId: z.string().min(1).optional().describe('Environment ID of the calling coordinator (defaults to localEnvironmentId in server config; pass when calling a shared placement server from another host)'),
   workload: z.enum(['build', 'light']).optional().describe('Pending CPU/MB reservation profile: build (default for worktree) or light (default for shared)'),
   hostAffinity: z.enum(['any', 'local']).optional().describe('Set local when a slice depends on local unpublished commits or host-local binary assets (e.g. cached PNGs)'),
-  dispatchMode: z.enum(['delegate_task', 'sub_coordinator']).optional().describe('delegate_task (default) enforces T3 remote worktree capability; sub_coordinator permits routing remote worktree slices via a snoozed sub:<initiative>/<host> worker pool'),
+  dispatchMode: z.enum(['delegate_task', 'sub_coordinator']).optional().describe('Deprecated and ignored; accepted so existing callers keep working until fleet cutover'),
   reserve: z.boolean().optional().describe('Record a decaying pending CPU/MB reservation on the selected host (defaults to true when reservationsFile or nicelyStatusUrl is configured). Existing reservations are still read even when false.'),
 });
 
@@ -170,7 +170,6 @@ async function fetchFreshT3Host(host, cacheKey, eligibilityTtlMs, errorCacheTtlM
           cachedAt: receivedAt,
           eligibility: {
             environmentId: entry.environmentId,
-            remoteDelegatedWorktrees: entry.remoteDelegatedWorktrees,
             label: entry.label,
             serverVersion: entry.serverVersion,
             projects: entry.projects,
@@ -248,8 +247,7 @@ export async function choose(input, configPath) {
   // Phase 1: collect T3 eligibility/resources for all hosts in parallel.
   const t3Entries = await Promise.all(config.hosts.map(async host => {
     const hasNicely = Boolean(host.nicelyStatusUrl);
-    const needsSenderCap = input.isolation === 'worktree' && (input.dispatchMode ?? 'delegate_task') !== 'sub_coordinator' && host.environmentId === senderId;
-    if ((preferences.loadBalancingWeights[host.environmentId] ?? 50) === 0 && !needsSenderCap) {
+    if ((preferences.loadBalancingWeights[host.environmentId] ?? 50) === 0) {
       return { host, entry: { ...host, nicelyConfigured: hasNicely, error: 'manual-only weight' }, skipNicely: true };
     }
     const eligibilityTtlMs = hasNicely ? (config.eligibilityCacheTtlMs ?? 60_000) : 0;
@@ -364,12 +362,10 @@ export async function choose(input, configPath) {
       model: input.model,
       isolation: input.isolation,
       workload,
-      dispatchMode: input.dispatchMode ?? 'delegate_task',
       reserve: shouldReserve,
       status: result.status,
       selectedEnvironmentId: result.target?.environmentId ?? null,
       selectedLabel: result.label ?? null,
-      dispatchVia: result.dispatchVia ?? null,
       loadSource: result.loadSource ?? null,
       singleHostRepo: result.singleHostRepo ?? null,
       retryAfterSeconds: result.retryAfterSeconds ?? null,
