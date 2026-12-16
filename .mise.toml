@@ -3,3 +3,10 @@ node = "25.8.0"
 
 [tasks.test]
 run = "npm test"
+
+[tasks.verify]
+description = "Clean install dependencies and run the test suite"
+run = [
+  "npm ci",
+  { task = "test" },
+]
