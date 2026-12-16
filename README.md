@@ -19,7 +19,7 @@ Requires Node 25 locally, Node 22+ on SSH destinations, and a running T3 server 
 
 Use a stable absolute Node path in MCP registration. Do not use `npm start` as the MCP command: npm's banner would contaminate stdout.
 
-### Shared Streamable HTTP mode (multi-host, recommended)
+### Streamable HTTP mode (one instance per host, recommended)
 
 `node /absolute/path/to/t3-placement-mcp/src/http-server.mjs`
 
@@ -29,7 +29,9 @@ Runs ONE shared placement process on a loopback address (`T3_PLACEMENT_HTTP_HOST
 tailscale serve --bg --https=9449 http://127.0.0.1:9449
 ```
 
-Set `T3_PLACEMENT_ALLOWED_HOSTS=laptop.example.ts.net` so `Host` header DNS-rebinding checks permit the tailnet hostname. Running one shared HTTP server on the desktop host (where `client-settings.json` lives) lets coordinators on both desktop and headless hosts share one `reservations.json` file and one set of client weights without duplicating `client-settings.json`.
+Set `T3_PLACEMENT_ALLOWED_HOSTS=laptop.example.ts.net` so `Host` header DNS-rebinding checks permit the tailnet hostname.
+
+Run an instance on every always-on worker and on the cockpit, and register each host's T3 `t3-placement` MCP server against its own loopback `http://127.0.0.1:9449/mcp`. Each instance reads every host it can reach, so placement has no single point of failure; no `tailscale serve` is needed when every host calls its own instance. Each instance keeps its own config, sessions and `reservations.json`: a host picked by two instances at once is queued by `nicely`. Workers run it as a user systemd unit with linger, the Mac as a pitchfork job (both from the dotfiles).
 
 ## Configuration
 
@@ -64,6 +66,9 @@ Set `T3_PLACEMENT_ALLOWED_HOSTS=laptop.example.ts.net` so `Host` header DNS-rebi
 }
 ```
 
+- **`reachableFrom`** lists the sender environment IDs with a T3 link to that host. A sender outside the list never gets the host as a target (it is always reachable from itself). Omit it when every sender can reach the host. The cockpit's own entry sets it to the cockpit alone, because workers never link to it.
+- **`loadBalancing`** (`{ "enabled": true, "weights": { "<environmentId>": 0-100 } }`) replaces `preferencesFile` on a headless worker, which has no desktop `client-settings.json`. `preferencesFile` wins when both are set.
+
 ### Transport & `nicely` requirements
 
 - **`nicelyStatusUrl`** requires `nicely` with `--status-http 127.0.0.1:9448` (`GET /v1/status`). Because `nicely` enforces loopback-only binds, expose remote hosts tailnet-only via `tailscale serve --bg --https=9448 http://127.0.0.1:9448`. Only `https:` or loopback `http:` URLs are accepted.
@@ -82,6 +87,29 @@ t3 auth session issue --scope orchestration:read --ttl 30d --label t3-placement-
 ```
 
 When using direct `t3Origin` HTTPS from another machine, issue a separate, dedicated revocable session labeled for that caller (e.g. `--label t3-placement-mcp-from-laptop`) rather than copying another host's existing session file, and store it locally with mode `0600`. Never commit a session file or paste it into a prompt or transcript. Only the sole `orchestration:read` scope is accepted; renew through the CLI before expiry and revoke with `t3 auth session revoke` when retiring a host.
+
+## Register a node
+
+After the link script has linked a new worker, add it to the cockpit's `~/.config/t3-placement-mcp/fleet.json` and run `npm run register-node` on the cockpit (`-- --dry-run` shows the plan first):
+
+```json
+{
+  "nodes": [
+    { "label": "laptop", "environmentId": "laptop-env", "cockpit": true, "localNicelyStatusUrl": "http://127.0.0.1:9448/v1/status" },
+    { "label": "desktop", "environmentId": "desktop-env", "ssh": "desktop", "t3Origin": "https://desktop.example.ts.net:9443",
+      "nicelyStatusUrl": "https://desktop.example.ts.net:9448/v1/status", "localNicelyStatusUrl": "http://127.0.0.1:9448/v1/status" },
+    { "label": "dev-01", "environmentId": "dev-01-env", "ssh": "me@dev-01.example.ts.net", "t3": "/opt/t3/bin/t3", "t3Origin": "https://dev-01.example.ts.net:3801" }
+  ]
+}
+```
+
+Over SSH it brings every instance's config and sessions into line. The cockpit reads every node, and each worker reads every worker:
+
+- For each host an instance reads, it issues a dedicated `orchestration:read` session on that host, labelled `t3-placement-mcp-from-<reader>`, and stores it on the reader with mode `0600`. The token is never printed or put in argv.
+- It creates or updates the host entries in each config, and keeps other settings and any hosts the fleet doesn't name.
+- It copies the cockpit's load-balancing weights into each worker config.
+
+Rerunning it is safe: it only reissues missing or invalid sessions and those within 7 days of expiry, so run it again to renew. A worker without `nicelyStatusUrl` is scored degraded from T3 host resources.
 
 ## Use from a coordinator
 

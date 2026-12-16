@@ -281,3 +281,11 @@ test('singleHostRepo is true when only one configured host has the repository re
   assert.equal(avail.status, 'selected');
   assert.equal(avail.singleHostRepo, true);
 });
+
+test('never selects a host the sender cannot reach, even when it scores best', () => {
+  const hosts = [host('tkol', 0, { reachableFrom: ['tkol'] }), host('orchestra', .9)];
+  const fromWorker = choosePlacement({ ...input, senderEnvironmentId: 'orchestra' }, prefs, hosts, 'tkol', 1000);
+  assert.notEqual(fromWorker.target?.environmentId, 'tkol');
+  assert.equal(fromWorker.candidates.find(c => c.environmentId === 'tkol').eligible, false);
+  assert.equal(choosePlacement({ ...input, senderEnvironmentId: 'tkol' }, prefs, hosts, 'tkol', 1000).target.environmentId, 'tkol');
+});

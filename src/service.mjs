@@ -36,7 +36,11 @@ const workloadEstimateSchema = z.object({
 });
 
 const configSchema = z.object({
-  preferencesFile: z.string().min(1),
+  preferencesFile: z.string().min(1).optional(),
+  loadBalancing: z.object({
+    enabled: z.boolean(),
+    weights: z.record(z.string(), z.number().int().min(0).max(100)),
+  }).optional().describe('Used when preferencesFile is absent: a headless worker has no desktop client-settings.json'),
   localEnvironmentId: z.string().min(1),
   reservationsFile: z.string().min(1).nullable().optional(),
   decisionsLogFile: z.string().min(1).nullable().optional(),
@@ -70,10 +74,11 @@ const configSchema = z.object({
     t3Origin: z.string().url().optional(),
     nicelyStatusUrl: z.string().url().optional(),
     sessionFile: z.string().min(1),
+    reachableFrom: z.array(z.string().min(1)).optional().describe('Sender environment IDs with a T3 link to this host; omit when every sender can reach it'),
     baseDir: z.string().optional(),
     t3TimeoutMs: z.number().int().positive().optional(),
   })).min(1),
-});
+}).refine(c => c.preferencesFile || c.loadBalancing, 'Set preferencesFile or loadBalancing');
 
 const preferencesSchema = z.object({
   loadBalancingEnabled: z.boolean(),
@@ -212,6 +217,9 @@ function resolveConfigPath(configPath) {
 
 async function loadConfigAndPrefs(resolvedConfigPath) {
   const config = configSchema.parse(JSON.parse(await readFile(resolvedConfigPath, 'utf8')));
+  if (!config.preferencesFile) {
+    return { config, preferences: { loadBalancingEnabled: config.loadBalancing.enabled, loadBalancingWeights: config.loadBalancing.weights } };
+  }
   let preferences;
   try {
     preferences = preferencesSchema.parse(JSON.parse(await readFile(config.preferencesFile, 'utf8')));
@@ -272,7 +280,7 @@ export async function choose(input, configPath) {
   }));
 
   // Phase 2: fetch live nicely telemetry after T3 eligibility so a slow/offline peer never ages out a healthy peer's reading.
-  const hosts = await Promise.all(t3Entries.map(async ({ host, entry, eligibilityTtlMs, skipNicely }) => {
+  const collected = await Promise.all(t3Entries.map(async ({ host, entry, eligibilityTtlMs, skipNicely }) => {
     if (skipNicely || !host.nicelyStatusUrl) return entry;
     try {
       const status = await fetchNicelyStatus(host.nicelyStatusUrl);
@@ -295,6 +303,7 @@ export async function choose(input, configPath) {
       return hostEntry;
     }
   }));
+  const hosts = collected.map((entry, i) => ({ ...entry, reachableFrom: config.hosts[i].reachableFrom }));
 
   const workload = input.workload ?? (input.isolation === 'worktree' ? 'build' : 'light');
   const estimates = {
