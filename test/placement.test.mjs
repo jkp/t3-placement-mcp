@@ -43,22 +43,17 @@ test('missing project, model, disabled project provider, stale readings and erro
   }
 });
 
-test('remote worktree isolation is refused on this T3 build rather than silently sharing', () => {
-  assert.equal(choosePlacement({ ...input, isolation: 'worktree' }, prefs, [host('remote', 0)], 'local', 1000).status, 'unavailable');
+test('remote worktree selects a healthy remote host without any sender capability flag', () => {
+  const result = choosePlacement({ ...input, isolation: 'worktree' }, prefs, [host('local', .99), host('remote', 0)], 'local', 1000);
+  assert.equal(result.status, 'selected', result.candidates.find(c => c.environmentId === 'remote')?.reason);
+  assert.equal(result.target?.environmentId, 'remote');
+  assert.equal(result.isolation, 'worktree');
+  assert.equal(result.dispatchVia, 'delegate_task');
 });
 
 test('rejects ambiguous duplicate project matches', () => {
   const h = host('remote', 0); h.projects.push({ id: 'other', repository: input.repository });
   assert.equal(choosePlacement(input, prefs, [h], 'local', 1000).status, 'unavailable');
-});
-
-test('remote worktrees require the sending server capability, not the destination capability', () => {
-  const worktree = { ...input, isolation: 'worktree' };
-  const remote = host('remote', 0, { remoteDelegatedWorktrees: true });
-  assert.equal(choosePlacement(worktree, prefs, [host('local', .99), remote], 'local', 1000).status, 'unavailable');
-  const result = choosePlacement(worktree, prefs, [host('local', .99, { remoteDelegatedWorktrees: true }), remote], 'local', 1000);
-  assert.equal(result.target?.environmentId, 'remote');
-  assert.equal(result.isolation, 'worktree');
 });
 
 const nicely = (overrides = {}) => ({
@@ -144,7 +139,7 @@ test('t3_fallback surfaces nicelyError and never outscores an eligible healthy n
     nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 3, mem_budget_mb: 27648, mem_avail_mb: 8000, mem_pressure: 'normal' }),
   });
 
-  const res = choosePlacement({ ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' }, eqPrefs, [orchestraFallback, tkolHealthy], 'orchestra', 1000);
+  const res = choosePlacement({ ...input, isolation: 'worktree' }, eqPrefs, [orchestraFallback, tkolHealthy], 'orchestra', 1000);
   assert.equal(res.status, 'selected');
   assert.equal(res.target.environmentId, 'tkol');
   const orchDiag = res.candidates.find(c => c.environmentId === 'orchestra');
@@ -152,7 +147,7 @@ test('t3_fallback surfaces nicelyError and never outscores an eligible healthy n
   assert.equal(orchDiag.loadSource, 't3_fallback');
 });
 
-test('hostAffinity local and dispatchVia evaluate relative to senderEnvironmentId on a shared server', () => {
+test('hostAffinity local evaluates relative to senderEnvironmentId and defaults to localId', () => {
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { orchestra: 50, tkol: 50 } };
   const orchestra = host('orchestra', 0.5, { nicelyConfigured: true, nicely: nicely({ mem_backstop: true }) });
   const tkol = host('tkol', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 2, mem_budget_mb: 27648, mem_avail_mb: 9600, mem_pressure: 'normal' }) });
@@ -168,29 +163,30 @@ test('hostAffinity local and dispatchVia evaluate relative to senderEnvironmentI
   assert.equal(localOnly.status, 'unavailable');
   assert.ok(localOnly.retryAfterSeconds > 0);
 
-  // Calling from orchestra and landing on tkol must report dispatchVia='sub_coordinator'.
-  const bridged = choosePlacement(
-    { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator', senderEnvironmentId: 'orchestra' },
+  // Without hostAffinity='local', calling from orchestra lands on healthy remote tkol via native delegate_task.
+  const remote = choosePlacement(
+    { ...input, isolation: 'worktree', senderEnvironmentId: 'orchestra' },
     eqPrefs,
     [orchestra, tkol],
     'tkol',
     1000,
   );
-  assert.equal(bridged.status, 'selected');
-  assert.equal(bridged.target.environmentId, 'tkol');
-  assert.equal(bridged.dispatchVia, 'sub_coordinator');
+  assert.equal(remote.status, 'selected');
+  assert.equal(remote.target.environmentId, 'tkol');
+  assert.equal(remote.dispatchVia, 'delegate_task');
 
-  // Calling from tkol and landing on tkol must report dispatchVia='delegate_task'.
-  const direct = choosePlacement(
-    { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator', senderEnvironmentId: 'tkol' },
+  // Omitting senderEnvironmentId defaults to localId ('tkol'), so hostAffinity='local' picks tkol over higher-scoring orchestra.
+  const orchestraHealthy = host('orchestra', 0.05, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 24, cpus_pool: 21, cores_busy: 1, mem_budget_mb: 23873, mem_avail_mb: 20000 }) });
+  const defaultLocal = choosePlacement(
+    { ...input, isolation: 'worktree', hostAffinity: 'local' },
     eqPrefs,
-    [orchestra, tkol],
+    [orchestraHealthy, tkol],
     'tkol',
     1000,
   );
-  assert.equal(direct.status, 'selected');
-  assert.equal(direct.target.environmentId, 'tkol');
-  assert.equal(direct.dispatchVia, 'delegate_task');
+  assert.equal(defaultLocal.status, 'selected');
+  assert.equal(defaultLocal.target.environmentId, 'tkol');
+  assert.equal(defaultLocal.dispatchVia, 'delegate_task');
 });
 
 test('burst replay splits builds across both hosts without overcommitting capacity, then defers when full', () => {
@@ -205,7 +201,7 @@ test('burst replay splits builds across both hosts without overcommitting capaci
   let deferred = null;
   for (let i = 0; i < 20; i++) {
     const res = choosePlacement(
-      { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' },
+      { ...input, isolation: 'worktree' },
       eqPrefs,
       [orchestra, tkol],
       'orchestra',
@@ -239,7 +235,7 @@ test('localPreferenceFactor keeps work on the calling host on ties and close cal
   const orchClose = host('orchestra', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 11.5, cores_busy: 0, mem_budget_mb: 20000, mem_avail_mb: 16000, mem_pressure: 'psi 0.00%' }) });
 
   const stayLocal = choosePlacement(
-    { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator', senderEnvironmentId: 'tkol' },
+    { ...input, isolation: 'worktree', senderEnvironmentId: 'tkol' },
     eqPrefs,
     [tkolClose, orchClose],
     'tkol',
@@ -254,7 +250,7 @@ test('localPreferenceFactor keeps work on the calling host on ties and close cal
   // Clear gap: orchestra has >3x tkol's headroom -> spills to orchestra even with 1.25x local margin.
   const orchWide = host('orchestra', 0.05, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 24, cpus_pool: 24, cores_busy: 0, mem_budget_mb: 24000, mem_avail_mb: 24000, mem_pressure: 'psi 0.00%' }) });
   const spillRemote = choosePlacement(
-    { ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator', senderEnvironmentId: 'tkol' },
+    { ...input, isolation: 'worktree', senderEnvironmentId: 'tkol' },
     eqPrefs,
     [tkolClose, orchWide],
     'tkol',
@@ -262,7 +258,7 @@ test('localPreferenceFactor keeps work on the calling host on ties and close cal
   );
   assert.equal(spillRemote.status, 'selected');
   assert.equal(spillRemote.target.environmentId, 'orchestra');
-  assert.equal(spillRemote.dispatchVia, 'sub_coordinator');
+  assert.equal(spillRemote.dispatchVia, 'delegate_task');
   assert.equal(spillRemote.singleHostRepo, false);
 });
 
@@ -271,13 +267,13 @@ test('singleHostRepo is true when only one configured host has the repository re
   const tkolFull = host('tkol', 0.9, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 7, cpus_used: 7, cores_busy: 14, mem_budget_mb: 27648, mem_avail_mb: 9000, mem_pressure: 'normal' }) });
   const orchNoRepo = host('orchestra', 0.1, { projects: [], nicelyConfigured: true, nicely: nicely() });
 
-  const unavail = choosePlacement({ ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' }, eqPrefs, [tkolFull, orchNoRepo], 'tkol', 1000);
+  const unavail = choosePlacement({ ...input, isolation: 'worktree' }, eqPrefs, [tkolFull, orchNoRepo], 'tkol', 1000);
   assert.equal(unavail.status, 'unavailable');
   assert.equal(unavail.singleHostRepo, true);
   assert.ok(unavail.retryAfterSeconds > 0);
 
   const tkolFree = host('tkol', 0.1, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 12, cpus_used: 0, cores_busy: 1, mem_budget_mb: 27648, mem_avail_mb: 12000, mem_pressure: 'normal' }) });
-  const avail = choosePlacement({ ...input, isolation: 'worktree', dispatchMode: 'sub_coordinator' }, eqPrefs, [tkolFree, orchNoRepo], 'tkol', 1000);
+  const avail = choosePlacement({ ...input, isolation: 'worktree' }, eqPrefs, [tkolFree, orchNoRepo], 'tkol', 1000);
   assert.equal(avail.status, 'selected');
   assert.equal(avail.singleHostRepo, true);
 });

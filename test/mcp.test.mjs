@@ -27,9 +27,8 @@ test('end-to-end: MCP lists and calls placement, then honours changed preference
   assert.equal(disabled.structuredContent.status, 'disabled');
 });
 
-test('end-to-end: remote builders become eligible only when the sender advertises support', async t => {
-  const capabilities = {};
-  const local = await fixture(t, { capabilities });
+test('end-to-end: remote worktrees select a remote host without sender capability and accept deprecated dispatchMode', async t => {
+  const local = await fixture(t);
   const remote = await fixture(t, { environmentId: 'remote' });
   const config = JSON.parse(await readFile(local.configPath, 'utf8'));
   config.hosts.push({ environmentId: 'remote', label: 'remote', sessionFile: remote.sessionFile, baseDir: remote.root });
@@ -39,12 +38,20 @@ test('end-to-end: remote builders become eligible only when the sender advertise
   const client = new Client({ name: 'remote-builder-test', version: '1' });
   t.after(() => client.close());
   await client.connect(transport);
-  const arguments_ = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'worktree' };
-  assert.equal((await client.callTool({ name: 'choose_delegate_environment', arguments: arguments_ })).structuredContent.status, 'unavailable');
-  capabilities.remoteDelegatedWorktrees = true;
-  const result = (await client.callTool({ name: 'choose_delegate_environment', arguments: arguments_ })).structuredContent;
-  assert.equal(result.target?.environmentId, 'remote');
-  assert.equal(result.isolation, 'worktree');
+  const base = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'worktree' };
+  const baseline = await client.callTool({ name: 'choose_delegate_environment', arguments: base });
+  assert.notEqual(baseline.isError, true);
+  assert.equal(baseline.structuredContent.status, 'selected');
+  assert.equal(baseline.structuredContent.target?.environmentId, 'remote');
+  assert.equal(baseline.structuredContent.isolation, 'worktree');
+  assert.equal(baseline.structuredContent.dispatchVia, 'delegate_task');
+  for (const dispatchMode of ['delegate_task', 'sub_coordinator']) {
+    const res = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, dispatchMode } });
+    assert.notEqual(res.isError, true, dispatchMode);
+    assert.equal(res.structuredContent.status, 'selected', dispatchMode);
+    assert.deepEqual(res.structuredContent.target, baseline.structuredContent.target, dispatchMode);
+    assert.equal(res.structuredContent.dispatchVia, 'delegate_task', dispatchMode);
+  }
 });
 
 test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:false reads, auto-releases active_threads, and handles nicely fallback', async t => {
@@ -112,7 +119,7 @@ test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:fals
   t.after(() => client.close());
   await client.connect(transport);
 
-  const reqArgs = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'worktree', dispatchMode: 'sub_coordinator' };
+  const reqArgs = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'worktree' };
   // Fire 12 placements concurrently so both hosts fill up and overflow defers.
   const results = await Promise.all(Array.from({ length: 12 }, () => client.callTool({ name: 'choose_delegate_environment', arguments: reqArgs })));
   const structured = results.map(r => r.structuredContent);
@@ -121,7 +128,7 @@ test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:fals
 
   assert.ok(selected.some(r => r.target.environmentId === 'orchestra'));
   assert.ok(selected.some(r => r.target.environmentId === 'tkol'));
-  assert.ok(selected.filter(r => r.target.environmentId === 'tkol').every(r => r.dispatchVia === 'sub_coordinator'));
+  assert.ok(selected.every(r => r.dispatchVia === 'delegate_task'));
   assert.ok(deferred.length >= 1, 'overflow calls must defer once projected headroom is full');
   assert.ok(deferred.every(r => r.retryAfterSeconds > 0));
 

@@ -5,10 +5,9 @@ import { collectLocal } from '../src/collector.mjs';
 import { writeFile } from 'node:fs/promises';
 
 test('integration: reads T3 APIs with a dedicated read-only session without returning credentials', async t => {
-  const f = await fixture(t, { capabilities: { remoteDelegatedWorktrees: true } });
+  const f = await fixture(t);
   const host = await collectLocal({ sessionFile: f.sessionFile, baseDir: f.root });
   assert.equal(host.environmentId, 'local');
-  assert.equal(host.remoteDelegatedWorktrees, true);
   assert.equal(host.projects[0].repository, 'github.com/example/app');
   assert.equal(host.resources.cpuCount, 8);
   assert.deepEqual(host.providers[0].models, ['opus', 'opus-alias']);

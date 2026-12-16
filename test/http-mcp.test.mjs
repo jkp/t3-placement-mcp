@@ -108,7 +108,7 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
     'release_delegate_placement',
   ]);
 
-  // Omitting senderEnvironmentId evaluates relative to server localEnvironmentId ('tkol') -> landing on orchestra returns sub_coordinator.
+  // Omitting senderEnvironmentId defaults to server localEnvironmentId ('tkol'), so hostAffinity='local' picks tkol even though orchestra scores higher.
   const fromDefault = (await client.callTool({
     name: 'choose_delegate_environment',
     arguments: {
@@ -116,15 +116,15 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
       providerInstanceId: 'claudeAgent',
       model: 'opus',
       isolation: 'worktree',
-      dispatchMode: 'sub_coordinator',
+      hostAffinity: 'local',
       reserve: false,
     },
   })).structuredContent;
   assert.equal(fromDefault.status, 'selected');
-  assert.equal(fromDefault.target.environmentId, 'orchestra');
-  assert.equal(fromDefault.dispatchVia, 'sub_coordinator');
+  assert.equal(fromDefault.target.environmentId, 'tkol');
+  assert.equal(fromDefault.dispatchVia, 'delegate_task');
 
-  // Passing senderEnvironmentId='orchestra' evaluates relative to orchestra -> landing on orchestra returns delegate_task.
+  // Passing senderEnvironmentId='orchestra' without hostAffinity selects higher-scoring orchestra with a reservation.
   const fromOrch = (await client.callTool({
     name: 'choose_delegate_environment',
     arguments: {
@@ -132,7 +132,6 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
       providerInstanceId: 'claudeAgent',
       model: 'opus',
       isolation: 'worktree',
-      dispatchMode: 'sub_coordinator',
       senderEnvironmentId: 'orchestra',
     },
   })).structuredContent;

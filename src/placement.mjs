@@ -179,7 +179,6 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
   const cfg = { ...DEFAULT_SCORING_CONFIG, ...(options.scoringConfig ?? {}) };
   const pendingMap = options.pendingDemandByHost instanceof Map ? options.pendingDemandByHost : new Map();
   const senderId = input.senderEnvironmentId ?? localId;
-  const dispatchMode = input.dispatchMode ?? 'delegate_task';
   const hostAffinity = input.hostAffinity ?? 'any';
   const workload = input.workload ?? (input.isolation === 'worktree' ? 'build' : 'light');
   const workloadEstimate = options.workloadEstimate
@@ -187,7 +186,6 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     ?? DEFAULT_WORKLOAD_ESTIMATES[workload]
     ?? DEFAULT_WORKLOAD_ESTIMATES.build;
 
-  const remoteWorktreesSupported = hosts.some(host => host.environmentId === senderId && !host.error && host.remoteDelegatedWorktrees === true);
   const useProjectedScorer = hosts.some(host => host.nicely != null || host.nicelyConfigured === true);
 
   const candidates = hosts.map(host => {
@@ -207,9 +205,6 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
       reason = 'provider not eligible';
     }
     if (!reason && !provider.models.includes(input.model)) reason = 'requested model not advertised';
-    if (!reason && input.isolation === 'worktree' && host.environmentId !== senderId && dispatchMode !== 'sub_coordinator' && !remoteWorktreesSupported) {
-      reason = 'sending T3 server does not advertise remote worktree delegation';
-    }
 
     if (reason) {
       return {
@@ -313,10 +308,6 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     };
   }
 
-  const dispatchVia = (input.isolation === 'worktree' && selectedId !== senderId && dispatchMode === 'sub_coordinator')
-    ? 'sub_coordinator'
-    : 'delegate_task';
-
   return {
     status: 'selected',
     target: {
@@ -326,7 +317,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
       model: input.model,
     },
     isolation: input.isolation,
-    dispatchVia,
+    dispatchVia: 'delegate_task',
     loadSource: selected.loadSource,
     label: selected.label,
     singleHostRepo,
