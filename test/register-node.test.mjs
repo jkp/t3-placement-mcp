@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeConfig } from '../scripts/register-node.mjs';
+import { mergeConfig, sessionState } from '../scripts/register-node.mjs';
 
 const mac = { label: 'mac', environmentId: 'mac', cockpit: true, localNicelyStatusUrl: 'http://127.0.0.1:9448/v1/status' };
 const w1 = { label: 'w1', environmentId: 'w1', ssh: 'w1', t3Origin: 'https://w1.ts.net:9443', nicelyStatusUrl: 'https://w1.ts.net:9448/v1/status' };
@@ -24,4 +24,15 @@ test('rerunning changes nothing and keeps settings and hosts the fleet does not 
   assert.ok(once.hosts.some(h => h.environmentId === 'old'));
   assert.deepEqual(mergeConfig(once, w1, [mac, w1, w2], '/home/w', weights), once);
   assert.throws(() => mergeConfig(existing, w2, [mac, w1, w2], '/home/w', weights), /does not match/);
+});
+
+test('sessions are renewed once fewer than 7 days remain, or when their expiry is unreadable', () => {
+  const day = 24 * 3600_000, now = Date.parse('2027-01-01T00:00:00Z');
+  const at = ms => ({ scopes: ['orchestration:read'], token: 't', expiresAt: new Date(now + ms).toISOString() });
+  assert.equal(sessionState(at(30 * day), now), 'valid');
+  assert.equal(sessionState(at(7 * day + 60_000), now), 'valid');
+  assert.equal(sessionState(at(7 * day - 60_000), now), 'expiring');
+  assert.equal(sessionState(at(-day), now), 'expiring');
+  assert.equal(sessionState({ ...at(30 * day), expiresAt: undefined }, now), 'expiring');
+  assert.equal(sessionState({ ...at(30 * day), scopes: ['orchestration:write'] }, now), 'invalid');
 });
