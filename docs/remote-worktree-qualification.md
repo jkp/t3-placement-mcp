@@ -7,7 +7,7 @@ Qualified on Wednesday, December 16, 2026 (`12/16/2026`). A stock T3 build deleg
 
 ## Attempt 1 (refused on a precondition)
 
-- At about 15:49 GMT (between 15:47 and 15:51, before attempt 2), from a thread in the `t3-placement-mcp` project on tkol to orchestra: `delegate_task(isolation: "worktree", target: {environmentId: "56ac6c85-85b3-4661-9e35-07754e0867c7", providerInstanceId: "antigravity", model: "gemini-4-neon"})`.
+- At about 15:49 GMT, from a thread in the `t3-placement-mcp` project on tkol to orchestra: `delegate_task(isolation: "worktree", target: {environmentId: "56ac6c85-85b3-4661-9e35-07754e0867c7", providerInstanceId: "antigravity", model: "gemini-4-neon"})`.
 - T3 refused before creating a child with `invalid_request`: `"No project there has this repository (github.com/jkp/t3-placement-mcp). Pass target.projectId; t3_project_list with this environmentId lists them. To bring the repository there, use t3_project_clone and then t3_project_create with this environmentId."`
 - Cause: orchestra has no T3 project registered for `github.com/jkp/t3-placement-mcp`. This is a project-registration precondition, not a refusal of remote worktree delegation.
 
@@ -25,7 +25,7 @@ Qualified on Wednesday, December 16, 2026 (`12/16/2026`). A stock T3 build deleg
 
 ## Limits
 
-- One probe, one host pair, and a trivial task (print three values). It does not exercise a long-running build, cancellation, or recovery from a network outage.
+- One probe, one host pair, and a trivial read-only task (it printed its hostname, working directory and Git HEAD). It does not exercise a long-running build, cancellation, or recovery from a network outage.
 - The repository must be registered as a T3 project on the target host; otherwise T3 refuses at launch, as attempt 1 shows. Placement already excludes such hosts (`repository not registered`).
 - Attempt 2 was run in a different repository (`github.com/jkp/coord`) from this one, because `github.com/jkp/t3-placement-mcp` is not registered on orchestra.
 - Placement is advisory.
