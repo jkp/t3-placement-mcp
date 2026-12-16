@@ -147,7 +147,7 @@ test('t3_fallback surfaces nicelyError and never outscores an eligible healthy n
   assert.equal(orchDiag.loadSource, 't3_fallback');
 });
 
-test('hostAffinity local evaluates relative to senderEnvironmentId on a shared server', () => {
+test('hostAffinity local evaluates relative to senderEnvironmentId and defaults to localId', () => {
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { orchestra: 50, tkol: 50 } };
   const orchestra = host('orchestra', 0.5, { nicelyConfigured: true, nicely: nicely({ mem_backstop: true }) });
   const tkol = host('tkol', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 2, mem_budget_mb: 27648, mem_avail_mb: 9600, mem_pressure: 'normal' }) });
@@ -174,6 +174,19 @@ test('hostAffinity local evaluates relative to senderEnvironmentId on a shared s
   assert.equal(remote.status, 'selected');
   assert.equal(remote.target.environmentId, 'tkol');
   assert.equal(remote.dispatchVia, 'delegate_task');
+
+  // Omitting senderEnvironmentId defaults to localId ('tkol'), so hostAffinity='local' picks tkol over higher-scoring orchestra.
+  const orchestraHealthy = host('orchestra', 0.05, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 24, cpus_pool: 21, cores_busy: 1, mem_budget_mb: 23873, mem_avail_mb: 20000 }) });
+  const defaultLocal = choosePlacement(
+    { ...input, isolation: 'worktree', hostAffinity: 'local' },
+    eqPrefs,
+    [orchestraHealthy, tkol],
+    'tkol',
+    1000,
+  );
+  assert.equal(defaultLocal.status, 'selected');
+  assert.equal(defaultLocal.target.environmentId, 'tkol');
+  assert.equal(defaultLocal.dispatchVia, 'delegate_task');
 });
 
 test('burst replay splits builds across both hosts without overcommitting capacity, then defers when full', () => {
