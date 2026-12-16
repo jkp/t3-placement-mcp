@@ -1,53 +1,31 @@
 # Remote-worktree qualification
 
-Qualified on Wednesday (11/18), 2026, using two disposable T3 homes and Git fixture
-repositories on tkol and Orchestra. No live T3 database was opened for writing;
-the existing frontend coordinator was not messaged or redirected.
+Qualified on Wednesday, December 16, 2026 (`12/16/2026`). A stock T3 build delegated an isolated worktree to a remote host; the probe passed.
 
-- Sender source: installed Nightly commit `cd9c39fe3c25ad71657cc0b8631b6de76775261e`,
-  with the remote-delegation patch adapted from glouno commit
-  `0ef1c6d31e3e0864556d7b76663ad536305f443a`.
-- Receiver: Orchestra's existing `0.1.11-nightly.20261117.4825` executable, started
-  against a new disposable home, reachable on its Tailscale address.
-- Agent: deterministic, free ACP fixture. It writes one file, reports its working
-  directory and Git HEAD, or holds its turn until cancelled. No paid model calls.
-- Transport: real thread-scoped MCP `delegate_task` through T3's authenticated
-  environment link, remote thread launch and normal completion follower.
+- T3 version on both hosts: `0.1.17-nightly.20261215.6288` (stock build, no patched sender and no capability flag).
+- Hosts: tkol (macOS arm64, environment `ee87f1cb-3f98-485e-bc5a-545e132dece0`) and orchestra (Linux x64, environment `56ac6c85-85b3-4661-9e35-07754e0867c7`).
 
-## Observed results
+## Attempt 1 (refused on a precondition)
 
-1. Worktree delegation succeeded. The child ran in a new worktree on Orchestra,
-   at parent HEAD `5db7dd7c74b4da4cc3a98bf2568142632651d7f2`, and wrote `isolated.txt`
-   there. Its completion and reported checkout arrived in the parent's task record.
-2. Dirty files in both root checkouts were preserved. The parent root had no
-   `isolated.txt`. The destination root retained its distinct dirty contents.
-3. A second child received a different worktree. `task_cancel` returned
-   `cancel_requested`; a subsequent remote thread read confirmed `interrupted`,
-   no active run and a completed cancellation timestamp.
-4. The original regression tests failed on the stock sender's explicit refusal.
-   With the patch, both affected suites passed all 113 tests. The required
-   changed-file check subsequently passed 115 tests, formatting, lint, knip,
-   GraphQL generation and affected typechecks before adding capability discovery.
-5. Placement tests cover unit selection, authenticated HTTP/WebSocket collection
-   and actual MCP stdio calls. Remote worktree selection requires the sender's
-   capability, including when its own placement weight is zero. All 13 placement
-   tests pass. The additional 13 environment tests and server/contracts
-   typechecks pass after capability discovery is added.
-6. The separate candidate app passes signature verification, its packaged CLI
-   runs, and its backend starts on the disposable home and advertises
-   `remoteDelegatedWorktrees: true`. The installed app archive hash is unchanged.
-7. The final live placement retry correctly returned unavailable when the SSH
-   read from Orchestra failed; it did not fall back to the overloaded laptop.
-   Remote eligibility after capability discovery is proved by the MCP fixture
-   test, not claimed as a successful final live placement call.
+- At about 15:49 GMT (between 15:47 and 15:51, before attempt 2), from a thread in the `t3-placement-mcp` project on tkol to orchestra: `delegate_task(isolation: "worktree", target: {environmentId: "56ac6c85-85b3-4661-9e35-07754e0867c7", providerInstanceId: "antigravity", model: "gemini-4-neon"})`.
+- T3 refused before creating a child with `invalid_request`: `"No project there has this repository (github.com/jkp/t3-placement-mcp). Pass target.projectId; t3_project_list with this environmentId lists them. To bring the repository there, use t3_project_clone and then t3_project_create with this environmentId."`
+- Cause: orchestra has no T3 project registered for `github.com/jkp/t3-placement-mcp`. This is a project-registration precondition, not a refusal of remote worktree delegation.
+
+## Attempt 2 (passed)
+
+- Same call shape, from thread `mcp:005ca411-22fb-4cb2-bac3-24f70b33891e` on tkol in the `coord` project (`github.com/jkp/coord`, registered as a T3 project on both hosts): `delegate_task(isolation: "worktree", mode: "async", target: {environmentId: "56ac6c85-85b3-4661-9e35-07754e0867c7", providerInstanceId: "antigravity", model: "gemini-4-neon"})`.
+- T3 accepted the call and returned `status: running` with `remoteChild: {environmentId: "56ac6c85-85b3-4661-9e35-07754e0867c7", threadId: "mcp:launch:ee3197ffdebde06f00805a2c7ca2d022531a3d866b6c3ee0695157d8a9c17eab", label: "orchestra"}`.
+- Child on orchestra, project `mcp:577cb376-297e-47e4-baeb-1fb0e9047243`: created 15:51:02 GMT, completed and settled 15:51:14 GMT (orchestra's clock).
+- Child output:
+  - `hostname`: `orchestra`
+  - `pwd`: `/home/jkp/.t3/worktrees/coord/t3-e4484d7e-a736da17fbcdc201`
+  - `git rev-parse HEAD`: `35fb51cedee2e0af7caf2b0fe3f13e676280045f` (`origin/main` of `jkp/coord`), branch `t3/e4484d7e`
+- Lineage, read on orchestra with `t3 thread show --json`: `delegatedFrom: {environmentId: "ee87f1cb-…", threadId: "mcp:005ca411-…"}`, `createdBy: "agent"`, `creationSource: "mcp"`, `parentThreadId: null`. The child carried `delegatedFrom`.
+- Hand-back: the result arrived in the parent thread as a completed delegated task, with no relay. The child was settled 12 seconds after creation and not archived.
 
 ## Limits
 
-This proves the remote worktree/lifecycle path using a deterministic ACP fixture,
-not paid Claude or Codex turns, desktop sign-in, passkeys or recovery from an
-actual network outage. The SSH collector requires an authorized SSH connection;
-1Password signing can wait for approval when locked. Retry/replay and missing-base behavior are covered by
-service tests. The destination needs the exact parent commit; this patch does
-not transfer commits or dirty changes. Placement is advisory, without a global
-capacity reservation. The running production coordinator has not adopted the
-patched sender.
+- One probe, one host pair, and a trivial task (print three values). It does not exercise a long-running build, cancellation, or recovery from a network outage.
+- The repository must be registered as a T3 project on the target host; otherwise T3 refuses at launch, as attempt 1 shows. Placement already excludes such hosts (`repository not registered`).
+- Attempt 2 was run in a different repository (`github.com/jkp/coord`) from this one, because `github.com/jkp/t3-placement-mcp` is not registered on orchestra.
+- Placement is advisory.

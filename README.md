@@ -1,11 +1,11 @@
 # T3 placement MCP
 
-A local stdio or loopback Streamable HTTP MCP server returning a `delegate_task` / `sub_coordinator` target recommendation.
+A local stdio or loopback Streamable HTTP MCP server returning a `delegate_task` target recommendation.
 It reads T3's saved client weights on every call, caches slow-changing T3 project/provider eligibility (never stale resource readings), scores hosts from live `nicely` CPU/RAM/PSI/queue telemetry (`GET /v1/status`) minus decaying cross-process pending CPU/MB reservations (falling back to fresh T3 host resources when `nicely` is not configured), and never launches agents, changes preferences, or edits checkouts.
 
 ## Tools
 
-- `choose_delegate_environment` — returns `selected`, `disabled`, or `unavailable` (with `retryAfterSeconds` when capacity-blocked). Optional inputs: `senderEnvironmentId` (for calling a shared placement server from another host), `workload` (`build` | `light`), `hostAffinity` (`any` | `local`), `dispatchMode` (`delegate_task` | `sub_coordinator`), `reserve` (`boolean`; existing reservations are still read even when `false`).
+- `choose_delegate_environment` — returns `selected`, `disabled`, or `unavailable` (with `retryAfterSeconds` when capacity-blocked). Optional inputs: `senderEnvironmentId` (for calling a shared placement server from another host), `workload` (`build` | `light`), `hostAffinity` (`any` | `local`), `reserve` (`boolean`; existing reservations are still read even when `false`), and deprecated `dispatchMode` (accepted and ignored).
 - `confirm_delegate_placement` — binds a launched `threadId` to a `reservationId` so the pending CPU/MB estimate auto-releases as soon as `nicely` reports that `threadId` in `active_threads`.
 - `release_delegate_placement` — releases a pending reservation early if a planned launch is aborted.
 
@@ -123,7 +123,6 @@ Call `choose_delegate_environment` immediately before a new delegation:
   "providerInstanceId": "antigravity",
   "model": "gemini-4-neon",
   "isolation": "worktree",
-  "dispatchMode": "sub_coordinator",
   "senderEnvironmentId": "56ac6c85-85b3-4661-9e35-07754e0867c7"
 }
 ```
@@ -131,13 +130,12 @@ Call `choose_delegate_environment` immediately before a new delegation:
 - Only `status: "selected"` supplies a `target`. Preserve the requested isolation and apply normal delegation authority and provider checks.
 - `disabled`, `unavailable` (respect `retryAfterSeconds` when capacity-blocked), or an MCP error means defer or surface the reason; never silently fall back locally.
 - After launching, call `confirm_delegate_placement(reservationId, threadId)` so the pending CPU/MB estimate auto-releases once `nicely` sees the thread in `active_threads`. Call `release_delegate_placement(reservationId)` if a planned launch is aborted.
-- When `dispatchVia: "sub_coordinator"`, route the portable inline brief via `t3_thread_send` to a snoozed `sub:<initiative>/<host-label>` worker-pool sub-coordinator on the target host rather than calling cross-host `delegate_task(isolation: "worktree")`.
 
 ## Boundaries
 
 - Soft dispatch reservations are advisory capacity estimates (default `build`: `2.5 CPU / 3072 MB / 15m`; `light`: `0.5 CPU / 512 MB / 5m`, tunable in `config.json`), not a hard kernel quota. `nicely` remains the authoritative machine resource governor.
 - CPU headroom caps free CPUs at `min(cpus_pool - cpus_used, cpus_nominal - cores_busy)` and gates on `psi_cpu_pct`, `mem_backstop`, macOS `mem_pressure`, Linux `psi N%`, and `queue_oldest_age_s`.
-- Remote `isolation: "worktree"` via `delegate_task` requires the **sending** T3 server to advertise `environment.capabilities.remoteDelegatedWorktrees: true`. Use `dispatchMode: "sub_coordinator"` with a snoozed remote worker-pool sub-coordinator on stock T3 builds.
+- Remote `isolation: "worktree"` is delegated natively by T3; `dispatchVia` is always `delegate_task`, and `dispatchMode` is accepted and ignored for older callers.
 - Host metadata collection reads T3's shell snapshot and provider configuration, but only project identity, provider eligibility and host resource data leave the collector. Credentials and conversation content are not returned or logged.
 
 ## Source and verification
