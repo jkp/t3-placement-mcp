@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +15,32 @@ import {
 import { createPlacementServer } from './mcp-server.mjs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+// /proc/net/tcp{,6} address form: IPv4 bytes reversed; ::1 as four little-endian words.
+const procAddress = address => address === '::1'
+  ? '00000000000000000000000001000000'
+  : /^\d+\.\d+\.\d+\.\d+$/.test(address)
+    ? address.split('.').reverse().map(b => Number(b).toString(16).padStart(2, '0')).join('').toUpperCase()
+    : null;
+const procEndpoint = (address, port) => `${procAddress(address)}:${port.toString(16).toUpperCase().padStart(4, '0')}`;
+
+// The uid owning the client end of a loopback connection, from Linux's socket table.
+export function loopbackPeerUid(procText, { clientAddress, clientPort, serverAddress, serverPort }) {
+  const want = `${procEndpoint(clientAddress, clientPort)} ${procEndpoint(serverAddress, serverPort)}`;
+  for (const line of procText.split('\n')) {
+    const fields = line.trim().split(/\s+/);
+    if (`${fields[1]} ${fields[2]}` === want) return Number(fields[7]);
+  }
+  return undefined;
+}
+
+function linuxPeerUid(socket) {
+  const table = ['/proc/net/tcp', '/proc/net/tcp6'].map(path => { try { return readFileSync(path, 'utf8'); } catch { return ''; } }).join('\n');
+  return loopbackPeerUid(table, {
+    clientAddress: socket.remoteAddress, clientPort: socket.remotePort,
+    serverAddress: socket.localAddress, serverPort: socket.localPort,
+  });
+}
 
 async function readBodyLimited(req, maxBytes) {
   const declared = Number(req.headers['content-length']);
@@ -87,6 +114,8 @@ export async function startHttpServer({
     .map(s => s.trim())
     .filter(Boolean),
   maxRequestBodySize = DEFAULT_MAX_REQUEST_BODY_SIZE,
+  // shortcut: macOS has no socket table to read, so any local user is trusted; check there too before running on a shared Mac.
+  peerUid = process.platform === 'linux' ? linuxPeerUid : null,
 } = {}) {
   const normalizedHost = host === '[::1]' ? '::1' : host;
   if (!LOOPBACK_HOSTS.has(normalizedHost)) {
@@ -179,6 +208,16 @@ export async function startHttpServer({
       }
     }
   });
+
+  // On a shared host other users reach loopback too: only this user's processes may use the server.
+  // Synchronous, so the socket closes before the HTTP parser reads a byte.
+  if (peerUid) {
+    server.on('connection', socket => {
+      let uid;
+      try { uid = peerUid(socket); } catch {}
+      if (uid !== process.getuid()) socket.destroy();
+    });
+  }
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);

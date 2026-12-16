@@ -154,3 +154,29 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
   })).structuredContent;
   assert.equal(rel.released, true);
 });
+
+test('loopbackPeerUid finds the uid owning the client end of a loopback connection, and nothing else', async () => {
+  const { loopbackPeerUid } = await import('../src/http-server.mjs');
+  // Real /proc/net/tcp rows: client 127.0.0.1:51234 -> server 127.0.0.1:9449, the server's accepted end, and an unrelated socket on the same ports.
+  const proc = [
+    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+    '   0: 0100007F:24E9 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 0000000000000000 100 0 0 10 0',
+    '   1: 0100007F:C822 0100007F:24E9 01 00000000:00000000 00:00000000 00000000  1001        0 2 1 0000000000000000 20 4 30 10 -1',
+    '   2: 0100007F:24E9 0100007F:C822 01 00000000:00000000 00:00000000 00000000  1000        0 3 1 0000000000000000 20 4 30 10 -1',
+    '   3: 0200007F:C822 0100007F:24E9 01 00000000:00000000 00:00000000 00000000  1000        0 4 1 0000000000000000 20 4 30 10 -1',
+  ].join('\n');
+  const conn = { clientAddress: '127.0.0.1', clientPort: 51234, serverAddress: '127.0.0.1', serverPort: 9449 };
+  assert.equal(loopbackPeerUid(proc, conn), 1001);
+  assert.equal(loopbackPeerUid(proc, { ...conn, clientPort: 51235 }), undefined);
+  const proc6 = '  sl  local_address rem_address\n   0: 00000000000000000000000001000000:C822 00000000000000000000000001000000:24E9 01 00000000:00000000 00:00000000 00000000  1002 0 5';
+  assert.equal(loopbackPeerUid(proc6, { ...conn, clientAddress: '::1', serverAddress: '::1' }), 1002);
+});
+
+test('http-server drops connections from another local user before reading a request', async t => {
+  let owner = process.getuid() + 1;
+  const running = await startHttpServer({ port: 0, peerUid: () => owner });
+  t.after(() => running.close());
+  await assert.rejects(fetch(running.healthUrl));
+  owner = process.getuid();
+  assert.equal((await fetch(running.healthUrl)).status, 200);
+});

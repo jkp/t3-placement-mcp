@@ -29,6 +29,8 @@ Runs ONE shared placement process on a loopback address (`T3_PLACEMENT_HTTP_HOST
 tailscale serve --bg --https=9449 http://127.0.0.1:9449
 ```
 
+On Linux it accepts connections only from processes running as its own user, so other accounts on a shared host can't drive placements with your T3 read sessions: it looks up each loopback connection's owner in `/proc/net/tcp` and drops the rest before reading a request, root included (so `tailscale serve` can't front it there). macOS has no such check; the cockpit is single-user.
+
 Set `T3_PLACEMENT_ALLOWED_HOSTS=laptop.example.ts.net` so `Host` header DNS-rebinding checks permit the tailnet hostname.
 
 Run an instance on every always-on worker and on the cockpit, and register each host's T3 `t3-placement` MCP server against its own loopback `http://127.0.0.1:9449/mcp`. Each instance reads every host it can reach, so placement has no single point of failure; no `tailscale serve` is needed when every host calls its own instance. Each instance keeps its own config, sessions and `reservations.json`: a host picked by two instances at once is queued by `nicely`. Workers run it as a user systemd unit with linger, the Mac as a pitchfork job (both from the dotfiles).
