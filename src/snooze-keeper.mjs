@@ -5,50 +5,28 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  createT3Request,
+  formatExitCause,
+  hasExactOperateScopes,
+  openRpcSocket,
+  resolveT3Origin,
+  rpc,
+  validateLoopbackOrigin,
+} from './t3-rpc.mjs';
 
 export const INDEFINITE_SNOOZE_UNTIL = '9999-12-31T23:59:59.000Z';
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
-const REQUIRED_SCOPES = new Set(['orchestration:read', 'orchestration:operate']);
 const SUB_TITLE_RE = /^(?:↳(?:\s|$)|sub:)/i;
 const AUTH_ERROR_RE = /unauth|forbidden|invalid session|expired|401|403/i;
 const SHELL_PATH = '/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true';
 const MAX_CONCURRENT_RENAMES = 4;
 const PROVENANCE_COOLDOWN_MS = 10 * 60_000;
 
-export function validateLoopbackOrigin(rawOrigin) {
-  const origin = new URL(rawOrigin);
-  if (origin.protocol !== 'http:' && origin.protocol !== 'https:') {
-    throw new Error('Snooze keeper origin must be http: or https:');
-  }
-  if (!LOOPBACK_HOSTS.has(origin.hostname)) {
-    throw new Error(`Snooze keeper only connects to loopback T3 servers, got ${origin.hostname}`);
-  }
-  return origin;
-}
-
-export function hasExactOperateScopes(scopes) {
-  if (!Array.isArray(scopes)) return false;
-  const unique = new Set(scopes);
-  if (unique.size !== REQUIRED_SCOPES.size) return false;
-  for (const required of REQUIRED_SCOPES) {
-    if (!unique.has(required)) return false;
-  }
-  return true;
-}
-
 function isNestedChildThread(thread) {
   if (thread?.lineage?.parentThreadId != null) return true;
   const id = typeof thread?.id === 'string' ? thread.id : '';
   return id.startsWith('thread:delegated-task:') || id.startsWith('thread:subagent:');
-}
-
-function formatExitCause(exit) {
-  if (!exit || typeof exit !== 'object') return '';
-  const raw = exit.cause ?? exit.error ?? exit.defect;
-  if (!raw) return '';
-  const text = typeof raw === 'string' ? raw : JSON.stringify(raw);
-  return text ? `: ${text.slice(0, 200)}` : '';
 }
 
 export function selectThreadsToSnooze(
@@ -249,49 +227,6 @@ async function readRenameThread(request, threadId) {
   }
 }
 
-async function rpc(socket, id, tag, payload = {}, timeoutMs = 15000) {
-  if (socket.readyState !== WebSocket.OPEN) {
-    throw new Error(`T3 RPC socket not open (${tag})`);
-  }
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => finish(new Error(`T3 RPC timed out (${tag})`)), timeoutMs);
-    const finish = (error, value) => {
-      clearTimeout(timer);
-      socket.removeEventListener('message', message);
-      socket.removeEventListener('error', failed);
-      socket.removeEventListener('close', failed);
-      error ? reject(error) : resolve(value);
-    };
-    const failed = () => finish(new Error(`T3 RPC connection ended (${tag})`));
-    const message = event => {
-      try {
-        for (const line of String(event.data).trim().split('\n')) {
-          if (!line) continue;
-          const frame = JSON.parse(line);
-          if (frame._tag === 'Defect') {
-            finish(new Error(`T3 RPC protocol defect (${tag})${formatExitCause(frame)}`));
-            return;
-          }
-          if (frame._tag !== 'Exit' || String(frame.requestId) !== id) continue;
-          finish(
-            frame.exit?._tag === 'Success'
-              ? null
-              : new Error(`T3 RPC rejected ${tag}${formatExitCause(frame.exit)}`),
-            frame.exit?.value,
-          );
-          return;
-        }
-      } catch {
-        finish(new Error('Invalid T3 RPC response'));
-      }
-    };
-    socket.addEventListener('message', message);
-    socket.addEventListener('error', failed);
-    socket.addEventListener('close', failed);
-    socket.send(JSON.stringify({ _tag: 'Request', id, tag, payload, headers: [] }) + '\n');
-  });
-}
-
 async function loadOperateSession(sessionFile) {
   if (!sessionFile) throw new Error('A dedicated snooze-keeper session file is required');
   const info = await stat(sessionFile);
@@ -320,34 +255,6 @@ async function appendAuditLog(logFile, entry) {
   await chmod(logFile, 0o600).catch(() => {});
 }
 
-async function openWebSocket(wsUrl, timeoutMs) {
-  const socket = new WebSocket(wsUrl);
-  try {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        socket.close();
-        reject(new Error('T3 WebSocket connect timed out'));
-      }, timeoutMs);
-      const cleanup = () => {
-        clearTimeout(timer);
-        socket.removeEventListener('open', onOpen);
-        socket.removeEventListener('error', onError);
-        socket.removeEventListener('close', onClose);
-      };
-      const onOpen = () => { cleanup(); resolve(); };
-      const onError = () => { cleanup(); reject(new Error('T3 WebSocket connect failed')); };
-      const onClose = () => { cleanup(); reject(new Error('T3 WebSocket closed during connect')); };
-      socket.addEventListener('open', onOpen);
-      socket.addEventListener('error', onError);
-      socket.addEventListener('close', onClose);
-    });
-    return socket;
-  } catch (err) {
-    try { socket.close(); } catch {}
-    throw err;
-  }
-}
-
 export function createSnoozeKeeper({
   baseDir = process.env.T3CODE_HOME?.trim() || join(homedir(), '.t3'),
   sessionFile = process.env.T3_SNOOZE_SESSION_FILE?.trim() ||
@@ -369,10 +276,7 @@ export function createSnoozeKeeper({
 
   async function resolveOrigin() {
     if (explicitOrigin) return validateLoopbackOrigin(explicitOrigin);
-    const runtime = JSON.parse(
-      await readFile(join(baseDir, 'userdata/server-runtime.json'), 'utf8'),
-    );
-    return validateLoopbackOrigin(runtime.origin);
+    return resolveT3Origin(baseDir);
   }
 
   async function prepareConnection() {
@@ -380,24 +284,7 @@ export function createSnoozeKeeper({
       resolveOrigin(),
       loadOperateSession(sessionFile),
     ]);
-    const headers = {
-      Authorization: 'Bearer ' + session.token,
-      'x-t3-orchestration-protocol': '2',
-    };
-    const request = async (path, method = 'GET') => {
-      const response = await fetch(new URL(path, origin), {
-        method,
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-        redirect: 'error',
-      });
-      if (!response.ok) {
-        const error = new Error(`T3 request ${path} failed: HTTP ${response.status}`);
-        error.status = response.status;
-        throw error;
-      }
-      return response.json();
-    };
+    const request = createT3Request(origin, session.token, timeoutMs);
 
     const cacheKey = `${origin.href}|${session.mtimeMs}`;
     if (verifiedKey !== cacheKey) {
@@ -415,12 +302,7 @@ export function createSnoozeKeeper({
 
   async function connectRpcSocket() {
     const { origin, session, request } = await prepareConnection();
-    const ticket = await request('/api/auth/websocket-ticket/rpc', 'POST');
-    const wsUrl = new URL('/ws', origin);
-    wsUrl.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
-    wsUrl.searchParams.set('orchestrationProtocol', '2');
-    wsUrl.searchParams.set('wsTicket', ticket.ticket);
-    const socket = await openWebSocket(wsUrl, timeoutMs);
+    const socket = await openRpcSocket(origin, request, timeoutMs);
     return { socket, origin, session, request };
   }
 
@@ -448,13 +330,7 @@ export function createSnoozeKeeper({
       return { checked, renamed: [], snoozed: [], errors: [] };
     }
 
-    const ticket = await request('/api/auth/websocket-ticket/rpc', 'POST');
-    const wsUrl = new URL('/ws', origin);
-    wsUrl.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
-    wsUrl.searchParams.set('orchestrationProtocol', '2');
-    wsUrl.searchParams.set('wsTicket', ticket.ticket);
-
-    const socket = await openWebSocket(wsUrl, timeoutMs);
+    const socket = await openRpcSocket(origin, request, timeoutMs);
     const renamed = [];
     const snoozed = [];
     const errors = [];

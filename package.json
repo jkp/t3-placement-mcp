@@ -21,5 +21,8 @@
   },
   "devDependencies": {
     "ws": "8.23.0"
+  },
+  "bin": {
+    "t3-pr-watch": "src/t3-pr-watch.mjs"
   }
 }

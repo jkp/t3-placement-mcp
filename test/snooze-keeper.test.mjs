@@ -10,13 +10,12 @@ import {
   coordKeyId,
   coordOwnedKeys,
   createSnoozeKeeper,
-  hasExactOperateScopes,
   parseCoordStatusKeys,
   selectThreadsToRename,
   selectThreadsToSnooze,
   startSnoozeKeeper,
-  validateLoopbackOrigin,
 } from '../src/snooze-keeper.mjs';
+import { hasExactOperateScopes, validateLoopbackOrigin } from '../src/t3-rpc.mjs';
 
 const NOW = Date.parse('2026-12-10T10:00:00.000Z');
 
