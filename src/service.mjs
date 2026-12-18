@@ -5,20 +5,25 @@ import { dirname, join } from 'node:path';
 import * as z from 'zod/v4';
 import { collectLocal } from './collector.mjs';
 import { fetchNicelyStatus } from './nicely.mjs';
-import { choosePlacement } from './placement.mjs';
+import { choosePlacement, choosePlacementLadder } from './placement.mjs';
+import { DEFAULT_LADDERS, resolveRungs, rungSchema } from './ladders.mjs';
 import { ReservationStore, DEFAULT_WORKLOAD_ESTIMATES } from './reservations.mjs';
 
 export const inputSchema = z.object({
   repository: z.string().min(1).describe('Exact T3 repository canonical key, e.g. github.com/supertest-ai/supertest'),
-  providerInstanceId: z.string().min(1),
-  model: z.string().min(1),
+  providerInstanceId: z.string().min(1).optional().describe('With model: a one-rung ladder. Give this, or role, or ladder.'),
+  model: z.string().min(1).optional(),
+  role: z.string().min(1).optional().describe('Name of a ladder in the placement config (or a built-in default such as builder or reviewer): the first rung with an eligible host that has capacity wins'),
+  ladder: z.array(rungSchema).min(1).optional().describe('Explicit ordered rungs, each provider:model[:effort]'),
+  exclude: z.array(rungSchema).optional().describe('Rungs to skip, matched on provider and model (e.g. one that just failed to launch)'),
+  excludeFamilies: z.array(z.string().min(1)).optional().describe('Provider families to skip, e.g. the builder\'s family when choosing a reviewer; claude and claudeAgent are the same family'),
   isolation: z.enum(['shared', 'worktree']).describe('worktree is delegated natively by T3 to the selected host; shared uses an existing checkout'),
   senderEnvironmentId: z.string().min(1).optional().describe('Environment ID of the calling coordinator (defaults to localEnvironmentId in server config; pass when calling a shared placement server from another host)'),
   workload: z.enum(['build', 'light']).optional().describe('Pending CPU/MB reservation profile: build (default for worktree) or light (default for shared)'),
   hostAffinity: z.enum(['any', 'local']).optional().describe('Set local when a slice depends on local unpublished commits or host-local binary assets (e.g. cached PNGs)'),
   dispatchMode: z.enum(['delegate_task', 'sub_coordinator']).optional().describe('Deprecated and ignored; accepted so existing callers keep working until fleet cutover'),
   reserve: z.boolean().optional().describe('Record a decaying pending CPU/MB reservation on the selected host (defaults to true when reservationsFile or nicelyStatusUrl is configured). Existing reservations are still read even when false.'),
-});
+}).refine(i => [Boolean(i.providerInstanceId && i.model), Boolean(i.role), Boolean(i.ladder)].filter(Boolean).length === 1, 'Give exactly one of providerInstanceId with model, role, or ladder');
 
 export const confirmInputSchema = z.object({
   reservationId: z.string().min(1),
@@ -42,6 +47,7 @@ const configSchema = z.object({
     weights: z.record(z.string(), z.number().int().min(0).max(100)),
   }).optional().describe('Used when preferencesFile is absent: a headless worker has no desktop client-settings.json'),
   localEnvironmentId: z.string().min(1),
+  ladders: z.record(z.string().min(1), z.array(rungSchema).min(1)).optional().describe('Role name to ordered rungs, each provider:model[:effort]; replaces a built-in default of the same name'),
   reservationsFile: z.string().min(1).nullable().optional(),
   decisionsLogFile: z.string().min(1).nullable().optional(),
   http: z.object({
@@ -236,6 +242,7 @@ export async function choose(input, configPath) {
   input = inputSchema.parse(input);
   const { config, preferences } = await loadConfigAndPrefs(resolvedConfigPath);
   const senderId = input.senderEnvironmentId ?? config.localEnvironmentId;
+  const { rungs, skipped } = resolveRungs(input, { ...DEFAULT_LADDERS, ...config.ladders });
   if (!preferences.loadBalancingEnabled) return choosePlacement(input, preferences, [], senderId);
 
   const now = Date.now();
@@ -322,7 +329,7 @@ export async function choose(input, configPath) {
       ? await store.pendingDemandByHost({ now: evalNow, activeThreadsByHost })
       : new Map();
 
-    const decision = choosePlacement(input, preferences, hosts, config.localEnvironmentId, evalNow, {
+    const decision = choosePlacementLadder(input, rungs, skipped, preferences, hosts, config.localEnvironmentId, evalNow, {
       pendingDemandByHost,
       scoringConfig: config.scoringConfig,
       workloadEstimate: estimates[workload],
@@ -358,8 +365,11 @@ export async function choose(input, configPath) {
       ts: new Date().toISOString(),
       senderEnvironmentId: senderId,
       repository: input.repository,
-      providerInstanceId: input.providerInstanceId,
-      model: input.model,
+      role: input.role ?? null,
+      rung: result.rung ?? null,
+      skipped: result.skipped ?? [],
+      providerInstanceId: result.target?.providerInstanceId ?? input.providerInstanceId ?? null,
+      model: result.target?.model ?? input.model ?? null,
       isolation: input.isolation,
       workload,
       reserve: shouldReserve,

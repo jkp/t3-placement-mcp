@@ -5,11 +5,29 @@ It reads T3's saved client weights on every call, caches slow-changing T3 projec
 
 ## Tools
 
-- `choose_delegate_environment` — returns `selected`, `disabled`, or `unavailable` (with `retryAfterSeconds` when capacity-blocked). Optional inputs: `senderEnvironmentId` (for calling a shared placement server from another host), `workload` (`build` | `light`), `hostAffinity` (`any` | `local`), `reserve` (`boolean`; existing reservations are still read even when `false`), and deprecated `dispatchMode` (accepted and ignored).
+- `choose_delegate_environment` — returns `selected`, `disabled`, or `unavailable` (with `retryAfterSeconds` when capacity-blocked). Choose what to launch with exactly one of `providerInstanceId` + `model` (a one-rung ladder), `role` (a named ladder, below) or `ladder` (explicit rungs); `exclude` and `excludeFamilies` narrow a ladder. Optional inputs: `senderEnvironmentId` (for calling a shared placement server from another host), `workload` (`build` | `light`), `hostAffinity` (`any` | `local`), `reserve` (`boolean`; existing reservations are still read even when `false`), and deprecated `dispatchMode` (accepted and ignored).
 - `confirm_delegate_placement` — binds a launched `threadId` to a `reservationId` so the pending CPU/MB estimate auto-releases as soon as `nicely` reports that `threadId` in `active_threads`.
 - `release_delegate_placement` — releases a pending reservation early if a planned launch is aborted.
 
 A provider whose T3 `usageLimits` window is at 100% until a future `resetsAt` (account-wide, or scoped to the requested model) makes its host ineligible with reason `quota exhausted until <resetsAt>`: T3 parks delegated launches against an exhausted account until it resets, so they would sit in `starting`. It is the same test T3 applies, read from each host's own `server.getConfig`.
+
+## Ladders
+
+A ladder is an ordered list of rungs, `provider:model[:effort]` (the syntax of review-workflow's model ladders; `provider` is the T3 provider instance id, e.g. `claudeAgent`, `codex`, `antigravity`). `choose_delegate_environment` tries the rungs in order and returns the first one with an eligible host that has capacity, so a provider that is out of quota, unavailable or full falls through to the next rung instead of leaving a delegate stuck in `starting`.
+
+- `role` names a ladder. `builder` and `reviewer` are built in (Claude, Codex and Antigravity in different orders); a `ladders` entry in the config replaces a built-in of the same name wholesale and may add new roles:
+
+  ```json
+  "ladders": {
+    "builder": ["codex:gpt-6.3-astra:high", "claudeAgent:claude-opus-5-5:high", "antigravity:gemini-4-neon:high"],
+    "light": ["claudeAgent:claude-sonnet-5-5"]
+  }
+  ```
+
+- `ladder` passes rungs in the call instead. `exclude` lists rungs to skip (matched on provider and model), e.g. one that just failed to launch. `excludeFamilies` skips whole families, e.g. the builder's family when choosing a reviewer; `claude` and `claudeAgent` are the same family.
+- A selected result's `target` carries the rung's `effort` when it has one, plus `rung` and `skipped`: every rung passed over, with the reason (`excluded by caller`, `quota exhausted until ...`, per-host eligibility reasons, `capacityBlocked` when only capacity was missing). Launch exactly the returned `(environmentId, providerInstanceId, model, effort)`.
+- When no rung is usable the result is `unavailable` with `skipped` for every rung (and `retryAfterSeconds` if any rung was only capacity-blocked). Defer; do not substitute a model yourself.
+- Callers that pass `providerInstanceId` and `model` get the same behaviour as before: a one-rung ladder.
 
 ## Run
 

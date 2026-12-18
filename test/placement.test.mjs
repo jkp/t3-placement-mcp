@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { choosePlacement, evaluateNicelyCandidate } from '../src/placement.mjs';
+import { choosePlacement, choosePlacementLadder, evaluateNicelyCandidate } from '../src/placement.mjs';
+import { resolveRungs } from '../src/ladders.mjs';
 
 const input = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
 const prefs = { loadBalancingEnabled: true, loadBalancingWeights: { local: 50, remote: 100 } };
@@ -61,6 +62,34 @@ test('a provider whose quota window is exhausted and not yet reset is skipped; r
     assert.equal(res.status === 'selected', selected, JSON.stringify({ windows, now }));
     if (!selected) assert.match(res.candidates[0].reason, /^quota exhausted until /);
   }
+});
+
+test('a ladder returns the first rung with an eligible host, with its effort, and says why earlier rungs were passed over', () => {
+  const provider = (instanceId, extra = {}) => ({ ...host('remote', 0).providers[0], instanceId, driver: instanceId, models: ['m'], ...extra });
+  const exhausted = { usageLimits: { windows: [{ id: 'primary', usedPercent: 100, resetsAt: new Date(9e12).toISOString() }] } };
+  const hosts = [host('remote', 0, { providers: [provider('codex', exhausted), provider('claudeAgent'), provider('antigravity')] })];
+  const ladder = ['codex:m:high', 'claudeAgent:m:medium', 'antigravity:m'];
+  const run = extra => {
+    const { rungs, skipped } = resolveRungs({ ...input, providerInstanceId: undefined, model: undefined, ladder, ...extra }, {});
+    return choosePlacementLadder(input, rungs, skipped, prefs, hosts, 'local', 1000);
+  };
+
+  const first = run({});
+  assert.equal(first.status, 'selected');
+  assert.deepEqual([first.target.providerInstanceId, first.target.model, first.target.effort], ['claudeAgent', 'm', 'medium']);
+  assert.match(first.skipped[0].reason, /quota exhausted until/);
+  assert.equal(first.skipped[0].rung, 'codex:m:high');
+
+  const second = run({ exclude: ['claudeAgent:m:low'], excludeFamilies: ['codex'] });
+  assert.deepEqual([second.target.providerInstanceId, second.target.effort], ['antigravity', undefined]);
+  assert.deepEqual(second.skipped.map(s => s.rung), ['codex:m:high', 'claudeAgent:m:medium']);
+
+  const none = run({ exclude: ['claudeAgent:m', 'antigravity:m'] });
+  assert.equal(none.status, 'unavailable');
+  assert.equal(none.skipped.length, 3);
+
+  const single = resolveRungs(input, {});
+  assert.deepEqual(single.rungs.map(r => [r.providerInstanceId, r.model]), [[input.providerInstanceId, input.model]]);
 });
 
 test('remote worktree selects a healthy remote host without any sender capability flag', () => {
