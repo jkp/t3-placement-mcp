@@ -106,6 +106,7 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
     'choose_delegate_environment',
     'confirm_delegate_placement',
     'release_delegate_placement',
+    'report_delegate_launch_failure',
   ]);
 
   // Omitting senderEnvironmentId defaults to server localEnvironmentId ('tkol'), so hostAffinity='local' picks tkol even though orchestra scores higher.
