@@ -17,7 +17,10 @@ import {
 
 const run = promisify(execFile);
 const WORK_MS = 9_000;
-const REVOKE_MS = 3_000; // Worst case: work, then waiting out an in-flight mint, then revoking: 15s.
+// Caps both the wait for a mint still running at the deadline and the revoke after it.
+// Worst case: WORK_MS + REVOKE_MS + REVOKE_MS = 15s.
+const REVOKE_MS = 3_000;
+const PASSING_CONCLUSIONS = new Set(['SUCCESS', 'SKIPPED', 'NEUTRAL', 'STALE']);
 const UNTIL = new Set(['checks', 'merged']);
 const USAGE = 'usage: t3-pr-watch --thread <threadId> --url <pull-request-url> [--until checks|merged]';
 
@@ -61,24 +64,31 @@ export function parsePullRequestUrl(raw) {
   };
 }
 
-/** gh's statusCheckRollup mixes CheckRuns (status) and commit StatusContexts (state). */
+function checkStatus(check) {
+  // gh's statusCheckRollup mixes CheckRuns (status + conclusion) and commit StatusContexts (state).
+  if (check.__typename === 'StatusContext') {
+    if (check.state === 'SUCCESS') return 'passed';
+    return check.state === 'PENDING' || check.state === 'EXPECTED' ? 'pending' : 'failed';
+  }
+  if (check.status !== 'COMPLETED') return 'pending';
+  return PASSING_CONCLUSIONS.has(check.conclusion) ? 'passed' : 'failed';
+}
+
+/** Mirrors T3's checksState: any failed check outranks a pending one. */
 export function hasPendingChecks(rollup) {
-  return (rollup ?? []).some(check =>
-    check.__typename === 'StatusContext'
-      ? check.state === 'PENDING' || check.state === 'EXPECTED'
-      : check.status !== 'COMPLETED',
-  );
+  const statuses = (rollup ?? []).map(checkStatus);
+  return !statuses.includes('failed') && statuses.includes('pending');
 }
 
 /**
- * The orchestration command T3's own watch_pull_request tool dispatches, minus its server-side
- * expectedEndedWatch race guard. checksPending seeds the first sync the way the tool does, so checks
- * that finish before T3's first poll still wake the thread.
+ * The command T3's own watch_pull_request MCP tool dispatches. It leaves out the tool's guard against
+ * a concurrent unwatch of the same PR. checksPending tells T3 that checks were still running when the
+ * watch began, so checks that finish before T3 first polls the PR still wake the thread.
  */
-export function buildWatchCommand({ threadId, pr, until, checksPending, commandId = randomUUID() }) {
+export function buildWatchCommand({ threadId, pr, until, checksPending }) {
   return {
     type: 'thread.pull-request.watch',
-    commandId,
+    commandId: randomUUID(),
     threadId,
     host: pr.host,
     repository: pr.repository,
@@ -132,7 +142,7 @@ function firstLine(text) {
   return String(text ?? '').trim().split('\n')[0];
 }
 
-async function watch({ threadId, pr, until }, { baseDir, t3Bin, sessionRef }) {
+async function watch({ threadId, pr, until }, { baseDir, t3Bin, state }) {
   const view = await readPullRequest(pr);
   if (view.state === 'MERGED' || view.state === 'CLOSED') {
     return `already ${view.state.toLowerCase()}, no watch needed: ${pr.url}`;
@@ -140,8 +150,8 @@ async function watch({ threadId, pr, until }, { baseDir, t3Bin, sessionRef }) {
   const origin = await resolveT3Origin(baseDir).catch(err => {
     throw new Error(`T3 server not found under ${baseDir} (is it running?): ${err.message}`);
   });
-  sessionRef.minting = mintSession(t3Bin);
-  const session = await sessionRef.minting.catch(err => {
+  state.minting = mintSession(t3Bin);
+  const session = await state.minting.catch(err => {
     throw new Error(`t3 auth session issue failed: ${firstLine(err.stderr) || err.message}`);
   });
   if (!hasExactOperateScopes(session.scopes) || typeof session.token !== 'string') {
@@ -150,6 +160,9 @@ async function watch({ threadId, pr, until }, { baseDir, t3Bin, sessionRef }) {
   const request = createT3Request(origin, session.token, WORK_MS);
   const socket = await openRpcSocket(origin, request, WORK_MS);
   try {
+    // Past the deadline the caller has already reported failure, so never register a watch after it.
+    if (state.timedOut) throw new Error('timed out before dispatch');
+    state.dispatched = true;
     await rpc(
       socket,
       '0',
@@ -160,9 +173,9 @@ async function watch({ threadId, pr, until }, { baseDir, t3Bin, sessionRef }) {
   } finally {
     socket.close();
   }
-  // The decider silently ignores some commands (e.g. a hidden link), so confirm the watch landed.
-  const bounded = await request(`/api/orchestration/threads/${encodeURIComponent(threadId)}/bounded`);
-  const started = findWatch(bounded.projection?.thread, pr);
+  // T3 can accept the command yet change nothing (e.g. the PR link is dismissed), so read the thread back.
+  const readBack = await request(`/api/orchestration/threads/${encodeURIComponent(threadId)}/bounded`);
+  const started = findWatch(readBack.projection?.thread, pr);
   if (!started) throw new Error(`T3 accepted the command but thread ${threadId} shows no watch on ${pr.url}`);
   return `watching ${pr.url} on ${threadId} until ${until ?? 'checks'} (started ${started.startedAt})`;
 }
@@ -172,19 +185,23 @@ export async function main(argv, {
   t3Bin = process.env.T3_BIN?.trim() || 't3',
 } = {}) {
   const args = parseWatchArgs(argv);
-  const sessionRef = { minting: null };
+  const state = { minting: null, timedOut: false, dispatched: false };
   let timer;
   const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out after ${WORK_MS / 1000}s`)), WORK_MS);
+    timer = setTimeout(() => {
+      state.timedOut = true;
+      const outcome = state.dispatched ? '; the watch was sent and may have registered, check the thread' : '';
+      reject(new Error(`timed out after ${WORK_MS / 1000}s${outcome}`));
+    }, WORK_MS);
   });
   try {
-    return await Promise.race([watch(args, { baseDir, t3Bin, sessionRef }), deadline]);
+    return await Promise.race([watch(args, { baseDir, t3Bin, state }), deadline]);
   } finally {
     clearTimeout(timer);
-    if (sessionRef.minting) {
+    if (state.minting) {
       // A mint still in flight at the deadline may land later: wait briefly so it gets revoked too.
       const session = await Promise.race([
-        sessionRef.minting.catch(() => null),
+        state.minting.catch(() => null),
         new Promise(resolve => setTimeout(resolve, REVOKE_MS, null)),
       ]);
       if (session?.sessionId) {

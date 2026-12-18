@@ -15,8 +15,6 @@ import {
   validateLoopbackOrigin,
 } from './t3-rpc.mjs';
 
-export { hasExactOperateScopes, validateLoopbackOrigin };
-
 export const INDEFINITE_SNOOZE_UNTIL = '9999-12-31T23:59:59.000Z';
 
 const SUB_TITLE_RE = /^(?:↳(?:\s|$)|sub:)/i;

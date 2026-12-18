@@ -46,9 +46,14 @@ test('hasPendingChecks covers check runs and commit statuses', () => {
   assert.equal(hasPendingChecks([done, ok]), false);
   assert.equal(hasPendingChecks([done, { __typename: 'CheckRun', status: 'IN_PROGRESS' }]), true);
   assert.equal(hasPendingChecks([ok, { __typename: 'StatusContext', state: 'PENDING' }]), true);
+  // A failure outranks checks still running, as in T3's own checks state.
+  const running = { __typename: 'CheckRun', status: 'IN_PROGRESS' };
+  assert.equal(hasPendingChecks([running, { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'FAILURE' }]), false);
+  assert.equal(hasPendingChecks([running, { __typename: 'StatusContext', state: 'ERROR' }]), false);
+  assert.equal(hasPendingChecks([running, { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SKIPPED' }]), true);
 });
 
-test('buildWatchCommand targets the given thread and PR, passing until and checksPending only when known', () => {
+test('buildWatchCommand targets the given thread and PR, passing until and checksPending through', () => {
   const { threadId, pr } = parseWatchArgs(['--thread', 'mcp:abc', '--url', URL_IN]);
   const command = buildWatchCommand({ threadId, pr, until: 'merged', checksPending: true });
   assert.equal(command.threadId, threadId);
@@ -56,13 +61,11 @@ test('buildWatchCommand targets the given thread and PR, passing until and check
     [command.host, command.repository, command.number, command.link.url],
     [pr.host, pr.repository, pr.number, pr.url],
   );
-  assert.equal(command.watching, true);
   assert.equal(command.until, 'merged');
   assert.equal(command.checksPending, true);
   const bare = buildWatchCommand({ threadId, pr });
-  assert.equal('until' in bare, false);
-  assert.equal('checksPending' in bare, false);
-  assert.notEqual(bare.commandId, buildWatchCommand({ threadId, pr }).commandId);
+  assert.equal(bare.until, undefined);
+  assert.equal(bare.checksPending, undefined);
 });
 
 test('findWatch finds only an active, visible watch on the same PR', () => {

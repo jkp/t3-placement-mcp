@@ -31,9 +31,12 @@ export function formatExitCause(exit) {
   if (!exit || typeof exit !== 'object') return '';
   const raw = exit.cause ?? exit.error ?? exit.defect;
   if (!raw) return '';
-  // Effect causes arrive as [{_tag:'Fail', error:{message}}]; the message alone reads best.
-  const message = [raw].flat().find(c => typeof c?.error?.message === 'string')?.error.message;
-  const text = message ?? (typeof raw === 'string' ? raw : JSON.stringify(raw));
+  // Effect causes arrive as [{_tag:'Fail', error:{_tag, message}}]; keep the tag so callers can still
+  // match error kinds (snooze-keeper's auth check) while the message stays readable.
+  const error = [raw].flat().find(c => typeof c?.error?.message === 'string')?.error;
+  const text = error
+    ? `${error._tag ? `${error._tag}: ` : ''}${error.message}`
+    : typeof raw === 'string' ? raw : JSON.stringify(raw);
   return text ? `: ${text.slice(0, 200)}` : '';
 }
 
