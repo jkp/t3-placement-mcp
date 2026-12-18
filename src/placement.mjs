@@ -381,7 +381,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
   };
 }
 
-// What t3_project_clone and t3_project_create need on the selected host before delegate_task.
+// Builds the arguments for t3_project_clone and t3_project_create, which a cold host needs before delegate_task.
 function cloneInstructions(repository, cloneRoot) {
   const title = repository.split('/').pop();
   return { repository, remoteUrl: `https://${repository}.git`, destinationPath: `${cloneRoot.replace(/\/+$/, '')}/${title}`, title };
