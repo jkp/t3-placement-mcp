@@ -166,6 +166,27 @@ Call `choose_delegate_environment` immediately before a new delegation:
 - `disabled`, `unavailable` (respect `retryAfterSeconds` when capacity-blocked), or an MCP error means defer or surface the reason; never silently fall back locally.
 - After launching, call `confirm_delegate_placement(reservationId, threadId)` so the pending CPU/MB estimate auto-releases once `nicely` sees the thread in `active_threads`. Call `release_delegate_placement(reservationId)` if a planned launch is aborted.
 
+## Watch a pull request from a script
+
+`t3-pr-watch` registers a T3 pull-request watch on a thread, so T3 wakes that thread when the PR's required checks pass (or, with `--until merged`, when it merges). It exists for callers such as coord that can't reach T3's MCP `watch_pull_request` tool.
+
+```fish
+t3-pr-watch --thread <threadId> --url https://github.com/<owner>/<repo>/pull/<n> [--until checks|merged]
+```
+
+- Exit `0` with one stdout line when the watch is registered (confirmed by reading the thread back), or when `gh pr view` says the PR is already merged or closed (no watch is made; the line says which).
+- Exit `1` with one `t3-pr-watch: <reason>` stderr line otherwise: bad arguments, `gh` failure, T3 not running, session or protocol errors, or T3 refusing the thread (unknown, subagent, settled or archived). It gives up after about 15 seconds.
+- Run it on the host that owns the thread: a watch only works on the thread's own T3 server, found through `$T3CODE_HOME/userdata/server-runtime.json` (default `~/.t3`). It needs `t3` (or `$T3_BIN`) and an authenticated `gh` on `PATH`.
+- It needs no stored token. Each run mints a 5-minute session scoped to exactly `orchestration:read` + `orchestration:operate` with `t3 auth session issue --label t3-pr-watch`, and revokes it with `t3 auth session revoke` before exiting. Being the Unix user that owns the T3 data directory is the credential.
+- Unlike the MCP tool, it does not guard against a concurrent unwatch of the same PR.
+
+To put it on `PATH`, install a wrapper that runs the checkout's file under the checkout's mise Node (it uses only Node built-ins, so `npm ci` is not needed for it):
+
+```bash
+printf '#!/bin/sh\nexec mise x -C "%s" -- node "%s/src/t3-pr-watch.mjs" "$@"\n' "$checkout" "$checkout" > ~/.local/bin/t3-pr-watch
+chmod +x ~/.local/bin/t3-pr-watch
+```
+
 ## Boundaries
 
 - Soft dispatch reservations are advisory capacity estimates (default `build`: `2.5 CPU / 3072 MB / 15m`; `light`: `0.5 CPU / 512 MB / 5m`, tunable in `config.json`), not a hard kernel quota. `nicely` remains the authoritative machine resource governor.
