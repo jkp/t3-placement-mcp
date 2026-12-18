@@ -14,8 +14,6 @@ export const DEFAULT_SCORING_CONFIG = {
   memPsiCriticalPct: 20,
   t3FallbackPenalty: 0.5,
   localPreferenceFactor: 1.25,
-  // A cold host must offer twice a warm host's headroom to win: the clone and first install cost minutes once.
-  coldClonePenalty: 0.5,
   retryAfterSeconds: 120,
 };
 
@@ -232,9 +230,8 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     const weight = preferences.loadBalancingWeights[host.environmentId] ?? 50;
     const projects = host.projects?.filter(p => p.repository === input.repository) ?? [];
     const project = projects.length === 1 ? projects[0] : null;
-    // Opt-in: a new worktree can start from a fresh clone; shared and local work need the existing checkout.
-    const cold = input.allowClone === true && projects.length === 0 && input.isolation === 'worktree' && hostAffinity !== 'local';
-    const scoreWeight = cold ? weight * cfg.coldClonePenalty : weight;
+    // A new worktree can start from a fresh clone (unless the caller opts out); shared and local work need the existing checkout.
+    const cold = input.allowClone !== false && projects.length === 0 && input.isolation === 'worktree' && hostAffinity !== 'local';
     const provider = host.providers?.find(p => p.instanceId === input.providerInstanceId);
     const enabled = (project && host.projectOverrides?.[project.id]?.providerInstances?.[input.providerInstanceId]?.enabled) ?? provider?.enabled;
     const pending = pendingMap.get(host.environmentId) ?? { cpus: 0, memMb: 0, count: 0 };
@@ -264,8 +261,8 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     if (useProjectedScorer) {
       const loadSource = host.nicely ? 'nicely' : 't3_fallback';
       const evalResult = host.nicely
-        ? evaluateNicelyCandidate(host.nicely, scoreWeight, pending, now, cfg, workloadEstimate)
-        : evaluateT3FallbackCandidate(host, scoreWeight, pending, now, cfg, workloadEstimate);
+        ? evaluateNicelyCandidate(host.nicely, weight, pending, now, cfg, workloadEstimate)
+        : evaluateT3FallbackCandidate(host, weight, pending, now, cfg, workloadEstimate);
       return {
         ...host, project, cold, weight,
         eligible: evalResult.eligible,
@@ -284,7 +281,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     const staleOrMissing = !r || r.cpuUtilization === null || now - sampleTs > 15_000;
     const eligible = !staleOrMissing && chooseLoadBalancedEnvironment([{ ...host, weight }], now) !== null;
     return {
-      ...host, project, cold, weight, scoreWeight, eligible,
+      ...host, project, cold, weight, eligible,
       capacityBlocked: !staleOrMissing && !eligible,
       degraded: false,
       reason: eligible
@@ -316,7 +313,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
       }
     }
   } else {
-    selectedId = chooseLoadBalancedEnvironment(candidates.filter(c => c.eligible).map(c => ({ ...c, weight: c.scoreWeight })), now);
+    selectedId = chooseLoadBalancedEnvironment(candidates.filter(c => c.eligible), now);
   }
 
   const selected = candidates.find(c => c.environmentId === selectedId);

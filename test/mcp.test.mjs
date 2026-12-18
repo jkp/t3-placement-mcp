@@ -25,10 +25,10 @@ test('end-to-end: MCP lists and calls placement, then honours changed preference
   assert.equal(result.structuredContent.target.environmentId, 'local');
   assert.equal(result.structuredContent.needsClone, false);
   const unregistered = { ...args, repository: 'github.com/example/other', isolation: 'worktree' };
-  assert.equal((await client.callTool({ name: 'choose_delegate_environment', arguments: unregistered })).structuredContent.status, 'unavailable');
+  assert.equal((await client.callTool({ name: 'choose_delegate_environment', arguments: { ...unregistered, allowClone: false } })).structuredContent.status, 'unavailable');
   const config = JSON.parse(await readFile(f.configPath, 'utf8'));
   await writeFile(f.configPath, JSON.stringify({ ...config, cloneRoot: '/srv/src' }));
-  const cold = (await client.callTool({ name: 'choose_delegate_environment', arguments: { ...unregistered, allowClone: true } })).structuredContent;
+  const cold = (await client.callTool({ name: 'choose_delegate_environment', arguments: unregistered })).structuredContent;
   assert.equal(cold.status, 'selected');
   assert.deepEqual([cold.target.environmentId, cold.target.projectId, cold.needsClone], ['local', null, true]);
   assert.deepEqual(cold.clone, { repository: 'github.com/example/other', remoteUrl: 'https://github.com/example/other.git', destinationPath: '/srv/src/other', title: 'other' });

@@ -23,7 +23,7 @@ export const inputSchema = z.object({
   workload: z.enum(['build', 'light']).optional().describe('Pending CPU/MB reservation profile: build (default for worktree) or light (default for shared)'),
   hostAffinity: z.enum(['any', 'local']).optional().describe('Set local when a slice depends on local unpublished commits or host-local binary assets (e.g. cached PNGs)'),
   dispatchMode: z.enum(['delegate_task', 'sub_coordinator']).optional().describe('Deprecated and ignored; accepted so existing callers keep working until fleet cutover'),
-  allowClone: z.boolean().optional().describe('Opt in (default false) to a worktree target on a host without the repository registered; check needsClone and clone the repository there first'),
+  allowClone: z.boolean().optional().describe('Default true: a worktree may target a host without the repository registered (needsClone). Pass false if you cannot clone and register it there first'),
   reserve: z.boolean().optional().describe('Record a decaying pending CPU/MB reservation on the selected host (defaults to true when reservationsFile or nicelyStatusUrl is configured). Existing reservations are still read even when false.'),
 }).refine(i => [Boolean(i.providerInstanceId && i.model), Boolean(i.role), Boolean(i.ladder)].filter(Boolean).length === 1, 'Give exactly one of providerInstanceId with model, role, or ladder');
 
@@ -83,7 +83,6 @@ const configSchema = z.object({
     memPsiCriticalPct: z.number().positive().max(100).optional(),
     t3FallbackPenalty: z.number().positive().max(1).optional(),
     localPreferenceFactor: z.number().min(1).max(10).optional(),
-    coldClonePenalty: z.number().positive().max(1).optional(),
     retryAfterSeconds: z.number().int().positive().optional(),
   }).optional(),
   hosts: z.array(z.object({

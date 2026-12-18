@@ -316,18 +316,19 @@ test('localPreferenceFactor keeps work on the calling host on ties and close cal
 });
 
 test('singleHostRepo is true when only one configured host has the repository registered', () => {
+  // Shared work cannot use the repo-less host, so tkol is the only candidate.
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { tkol: 50, orchestra: 50 } };
   const tkolFull = host('tkol', 0.9, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 7, cpus_used: 7, cores_busy: 14, mem_budget_mb: 27648, mem_avail_mb: 9000, mem_pressure: 'normal' }) });
   const orchNoRepo = host('orchestra', 0.1, { projects: [], nicelyConfigured: true, nicely: nicely() });
 
-  const unavail = choosePlacement({ ...input, isolation: 'worktree' }, eqPrefs, [tkolFull, orchNoRepo], 'tkol', 1000);
+  const unavail = choosePlacement(input, eqPrefs, [tkolFull, orchNoRepo], 'tkol', 1000);
   assert.equal(unavail.status, 'unavailable');
   assert.equal(unavail.singleHostRepo, true);
   assert.ok(unavail.retryAfterSeconds > 0);
 
   const tkolFree = host('tkol', 0.1, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 12, cpus_used: 0, cores_busy: 1, mem_budget_mb: 27648, mem_avail_mb: 12000, mem_pressure: 'normal' }) });
-  const avail = choosePlacement({ ...input, isolation: 'worktree' }, eqPrefs, [tkolFree, orchNoRepo], 'tkol', 1000);
-  assert.equal(avail.status, 'selected');
+  const avail = choosePlacement(input, eqPrefs, [tkolFree, orchNoRepo], 'tkol', 1000);
+  assert.equal(avail.target.environmentId, 'tkol');
   assert.equal(avail.singleHostRepo, true);
 });
 
@@ -339,9 +340,9 @@ test('never selects a host the sender cannot reach, even when it scores best', (
   assert.equal(choosePlacement({ ...input, senderEnvironmentId: 'tkol' }, prefs, hosts, 'tkol', 1000).target.environmentId, 'tkol');
 });
 
-test('with allowClone a worktree may go to a host without the repository (cold) only when it is much idler than a warm one, under every scorer', () => {
+test('by default a worktree may go to a host without the repository (cold), competing purely on load, under every scorer', () => {
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { warm: 50, cold: 50 } };
-  const wt = { ...input, isolation: 'worktree', allowClone: true };
+  const wt = { ...input, isolation: 'worktree' };
   const resources = (cpus, busy) => ({ sampledAt: 1000, cpuUtilization: busy / cpus, cpuCount: cpus, availableMemoryBytes: 16e9, totalMemoryBytes: 32e9 });
   const scorers = {
     nicely: (cpus, busy) => ({ nicelyConfigured: true, nicely: nicely({ cpus_nominal: cpus, cpus_pool: cpus, cores_busy: busy, mem_budget_mb: 20000, mem_avail_mb: 16000 }) }),
@@ -352,16 +353,16 @@ test('with allowClone a worktree may go to a host without the repository (cold) 
     const warm = (cpus, busy) => host('warm', busy / cpus, load(cpus, busy));
     const cold = (cpus, busy, extra = {}) => host('cold', busy / cpus, { ...load(cpus, busy), projects: [], ...extra });
 
-    // Comparable headroom (9 vs 10.8 free CPUs): the warm host wins and needs no clone.
-    const close = choosePlacement(wt, eqPrefs, [warm(10, 1), cold(12, 1.2)], 'elsewhere', 1000);
-    assert.equal(close.target?.environmentId, 'warm', name);
-    assert.equal(close.target.projectId, 'warm-project', name);
-    assert.equal(close.needsClone, false, name);
-    assert.equal(close.clone, undefined, name);
-    assert.deepEqual(close.candidates.map(c => [c.environmentId, c.needsClone]), [['warm', false], ['cold', true]], name);
+    // The idler warm host (10.8 vs 9 free CPUs) wins, reuses its project and needs no clone.
+    const warmIdler = choosePlacement(wt, eqPrefs, [warm(12, 1.2), cold(10, 1)], 'elsewhere', 1000);
+    assert.equal(warmIdler.target?.environmentId, 'warm', name);
+    assert.equal(warmIdler.target.projectId, 'warm-project', name);
+    assert.equal(warmIdler.needsClone, false, name);
+    assert.equal(warmIdler.clone, undefined, name);
+    assert.deepEqual(warmIdler.candidates.map(c => [c.environmentId, c.needsClone]), [['warm', false], ['cold', true]], name);
 
-    // A nearly idle 32-CPU host beats a loaded 14-CPU warm host: target carries no project and says how to clone.
-    const idle = choosePlacement(wt, eqPrefs, [warm(14, 8.4), cold(32, 0.6)], 'elsewhere', 1000);
+    // Swap the loads and the cold host wins with no handicap for the clone: target carries no project and says how to clone.
+    const idle = choosePlacement(wt, eqPrefs, [warm(10, 1), cold(12, 1.2)], 'elsewhere', 1000);
     assert.equal(idle.target?.environmentId, 'cold', name);
     assert.equal(idle.target.projectId, null, name);
     assert.equal(idle.needsClone, true, name);
@@ -369,20 +370,20 @@ test('with allowClone a worktree may go to a host without the repository (cold) 
     assert.deepEqual(idle.clone, { repository: input.repository, remoteUrl: 'https://github.com/example/app.git', destinationPath: '~/Development/app', title: 'app' }, name);
 
     // A host-level cloneRoot places the clone there.
-    const rooted = choosePlacement(wt, eqPrefs, [warm(14, 8.4), cold(32, 0.6, { cloneRoot: '/srv/src/' })], 'elsewhere', 1000);
+    const rooted = choosePlacement(wt, eqPrefs, [warm(10, 1), cold(12, 1.2, { cloneRoot: '/srv/src/' })], 'elsewhere', 1000);
     assert.equal(rooted.clone.destinationPath, '/srv/src/app', name);
   }
 });
 
-test('a cold host is ineligible without allowClone, for shared or local work, when its host-level provider is disabled, and under quota or cooldown', () => {
-  const wt = { ...input, isolation: 'worktree', allowClone: true };
+test('a cold host is ineligible with allowClone false, for shared or local work, when its host-level provider is disabled, and under quota or cooldown', () => {
+  const wt = { ...input, isolation: 'worktree' };
   const cold = (extra = {}) => host('remote', 0, { projects: [], ...extra });
   const provider = host('remote', 0).providers[0];
   const exhausted = { driver: 'claudeAgent', usageLimits: { windows: [{ id: 'primary', usedPercent: 100, resetsAt: new Date(9e12).toISOString() }] } };
   const cooldowns = [{ providerInstanceId: 'claudeAgent', model: 'opus', environmentId: 'remote', reason: 'stuck', expiresAt: 9e12 }];
   for (const [call, reason] of [
-    [() => choosePlacement({ ...wt, allowClone: undefined }, prefs, [cold()], 'local', 1000), /^repository not registered$/],
-    [() => choosePlacement({ ...input, allowClone: true }, prefs, [cold()], 'local', 1000), /^repository not registered$/],
+    [() => choosePlacement({ ...wt, allowClone: false }, prefs, [cold()], 'local', 1000), /^repository not registered$/],
+    [() => choosePlacement(input, prefs, [cold()], 'local', 1000), /^repository not registered$/],
     [() => choosePlacement({ ...wt, hostAffinity: 'local' }, prefs, [cold()], 'remote', 1000), /^repository not registered$/],
     [() => choosePlacement(wt, prefs, [cold({ providers: [{ ...provider, enabled: false }] })], 'local', 1000), /^provider not eligible$/],
     [() => choosePlacement(wt, prefs, [cold({ providers: [{ ...provider, ...exhausted }] })], 'local', 1000), /^quota exhausted until /],
