@@ -5,10 +5,12 @@ It reads T3's saved client weights on every call, caches slow-changing T3 projec
 
 ## Tools
 
-- `choose_delegate_environment` — returns `selected`, `disabled`, or `unavailable` (with `retryAfterSeconds` when capacity-blocked). Choose what to launch with exactly one of `providerInstanceId` + `model` (a one-rung ladder), `role` (a named ladder, below) or `ladder` (explicit rungs); `exclude` and `excludeFamilies` narrow a ladder. Optional inputs: `senderEnvironmentId` (for calling a shared placement server from another host), `workload` (`build` | `light`), `hostAffinity` (`any` | `local`), `reserve` (`boolean`; existing reservations are still read even when `false`), and deprecated `dispatchMode` (accepted and ignored).
+- `choose_delegate_environment` — returns `selected`, `disabled`, or `unavailable` (with `retryAfterSeconds` when capacity-blocked). Choose what to launch with exactly one of `providerInstanceId` + `model` (a one-rung ladder), `role` (a named ladder, below) or `ladder` (explicit rungs); `exclude` and `excludeFamilies` narrow a ladder. Optional inputs: `allowClone` (`boolean`, default `true`; see below), `senderEnvironmentId` (for calling a shared placement server from another host), `workload` (`build` | `light`), `hostAffinity` (`any` | `local`), `reserve` (`boolean`; existing reservations are still read even when `false`), and deprecated `dispatchMode` (accepted and ignored).
 - `confirm_delegate_placement` — binds a launched `threadId` to a `reservationId` so the pending CPU/MB estimate auto-releases as soon as `nicely` reports that `threadId` in `active_threads`.
 - `release_delegate_placement` — releases a pending reservation early if a planned launch is aborted.
 - `report_delegate_launch_failure` — records that a launch on `providerInstanceId` + `model` failed or never left `starting` (`reason`, optional `environmentId` to cool it down on one host only, optional `until` ISO timestamp; default one hour). `choose_delegate_environment` then skips that rung with reason `launch cooldown until ...: <reason>`, so the next call (or the next rung of a ladder) is placed elsewhere. Cooldowns live in `cooldowns.json` beside the reservations file (or beside the config when reservations are disabled; override with `cooldownsFile`), written atomically with `0600` permissions, and expired entries are pruned on the next write. Reads take no lock and write nothing; an unreadable file is logged and ignored so cooldowns never take placement down. `until` is capped at seven days ahead.
+
+A host without the repository registered (a cold host) can take an `isolation: "worktree"` delegation: placement makes setting the repository up there part of the launch rather than a reason to skip an idle host. Cold hosts compete on load exactly like hosts that have the repository; the clone is a one-time cost. A host with exactly one project for the repository is always used as is, never cloned again. Shared work and `hostAffinity: "local"` use an existing checkout, so they still need a registered project (`repository not registered`), and more than one matching project is `ambiguous project matches`. With no project, the host-level provider `enabled` flag decides (project overrides have nothing to apply to). A caller that cannot clone passes `allowClone: false`, which makes cold hosts ineligible (`repository not registered`) so `target.projectId` is always set. Every candidate carries `needsClone`; `singleHostRepo` counts only hosts with the repository registered. A host whose cached project list lacks the repository is read again from T3 on every call, so a repository registered a moment ago is found and not cloned twice.
 
 A provider whose T3 `usageLimits` window is at 100% until a future `resetsAt` (account-wide, or scoped to the requested model) makes its host ineligible with reason `quota exhausted until <resetsAt>`: T3 parks delegated launches against an exhausted account until it resets, so they would sit in `starting`. It is the same test T3 applies, read from each host's own `server.getConfig`.
 
@@ -90,6 +92,7 @@ Run an instance on every always-on worker and on the cockpit, and register each 
 ```
 
 - **`reachableFrom`** lists the sender environment IDs with a T3 link to that host. A sender outside the list never gets the host as a target (it is always reachable from itself). Omit it when every sender can reach the host. The cockpit's own entry sets it to the cockpit alone, because workers never link to it.
+- **`cloneRoot`** (top level, or per host entry) is the directory a cold host clones into, default `~/Development`; the clone goes to `<cloneRoot>/<repository name>`. Set it per host when home directories differ.
 - **`loadBalancing`** (`{ "enabled": true, "weights": { "<environmentId>": 0-100 } }`) replaces `preferencesFile` on a headless worker, which has no desktop `client-settings.json`. `preferencesFile` wins when both are set.
 
 ### Transport & `nicely` requirements
@@ -149,6 +152,17 @@ Call `choose_delegate_environment` immediately before a new delegation:
 ```
 
 - Only `status: "selected"` supplies a `target`. Preserve the requested isolation and apply normal delegation authority and provider checks.
+- `needsClone: false` means `target.projectId` is the host's registered project: delegate to it. `needsClone: true` means the host has no project for the repository yet and `target.projectId` is `null`. On `target.environmentId`:
+  1. Run `t3_project_clone` (`repository`, `remoteUrl`, `destinationPath` from `clone`; T3 expands `~` against that host's home). If `clone.destinationPath` already holds a checkout of the repository (cloned earlier but never registered), skip this step and reuse it; `destinationPath` is the same on every placement for that host and repository, so an earlier clone is always found there.
+  2. Run `t3_project_create` (`title: clone.title`, `workspaceRoot: clone.destinationPath`) once. If T3 says the folder is already registered (another delegation set it up first), use that project instead: `t3_project_list` on the host lists it.
+  3. Run `delegate_task` with the new project's id. Later placements find that host warm and return its `projectId`.
+
+  ```json
+  "target": { "environmentId": "dev-01-env", "projectId": null, "providerInstanceId": "claudeAgent", "model": "claude-opus-5-5" },
+  "needsClone": true,
+  "clone": { "repository": "github.com/supertest-ai/supertest", "remoteUrl": "https://github.com/supertest-ai/supertest.git", "destinationPath": "~/Development/supertest", "title": "supertest" }
+  ```
+
 - `disabled`, `unavailable` (respect `retryAfterSeconds` when capacity-blocked), or an MCP error means defer or surface the reason; never silently fall back locally.
 - After launching, call `confirm_delegate_placement(reservationId, threadId)` so the pending CPU/MB estimate auto-releases once `nicely` sees the thread in `active_threads`. Call `release_delegate_placement(reservationId)` if a planned launch is aborted.
 
