@@ -5,7 +5,7 @@ export function createPlacementServer({ configPath } = {}) {
   const server = new McpServer({ name: 't3-placement', version: '0.2.0' });
 
   server.registerTool('choose_delegate_environment', {
-    description: 'Recommend a delegate target using saved T3 client weights, registered project/provider eligibility, live nicely CPU/RAM/queue telemetry (when configured) with decaying pending CPU/MB reservations, or fresh T3 CPU/memory samples. Never launches agents or changes preferences. Use target only when status is selected; unavailable means defer.',
+    description: 'Recommend which host a delegate should run on. It weighs the saved T3 host weights, whether each host has the project and provider, and each host\'s free CPU and memory, read from the nicely resource governor when configured (less recent reservations) or from T3 otherwise. It never launches agents or changes preferences. Use target only when status is selected; unavailable means defer. A worktree may go to a host that does not have the repository registered yet; pass allowClone: false to rule such hosts out. Then target.projectId is null and needsClone is true. On target.environmentId, run t3_project_clone with clone.repository, clone.remoteUrl and clone.destinationPath, skipping it if that path already holds a checkout of the repository. Next run t3_project_create once with title clone.title and workspaceRoot clone.destinationPath; if T3 says that folder is already registered, use that project. Finally call delegate_task with the project id.',
     inputSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   }, async input => {
