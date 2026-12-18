@@ -86,7 +86,7 @@ function run(node, command, args, stdin) {
   });
 }
 
-// Runs on the reader. Its input rides in the program on stdin, never in argv.
+// sessionState is embedded in the reader program, which runs on the reader.
 // Renew under 7 days left; an unreadable expiry counts as expiring, never as fresh.
 export function sessionState(session, now) {
   const ok = session?.scopes?.length === 1 && session.scopes[0] === 'orchestration:read'
