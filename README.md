@@ -9,6 +9,8 @@ It reads T3's saved client weights on every call, caches slow-changing T3 projec
 - `confirm_delegate_placement` — binds a launched `threadId` to a `reservationId` so the pending CPU/MB estimate auto-releases as soon as `nicely` reports that `threadId` in `active_threads`.
 - `release_delegate_placement` — releases a pending reservation early if a planned launch is aborted.
 
+A provider whose T3 `usageLimits` window is at 100% until a future `resetsAt` (account-wide, or scoped to the requested model) makes its host ineligible with reason `quota exhausted until <resetsAt>`: T3 parks delegated launches against an exhausted account until it resets, so they would sit in `starting`. It is the same test T3 applies, read from each host's own `server.getConfig`.
+
 ## Run
 
 Requires Node 25 locally, Node 22+ on SSH destinations, and a running T3 server on each host. `mise install`, `npm ci`, then `mise run test` prepare this checkout.

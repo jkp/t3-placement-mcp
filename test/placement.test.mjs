@@ -43,6 +43,26 @@ test('missing project, model, disabled project provider, stale readings and erro
   }
 });
 
+test('a provider whose quota window is exhausted and not yet reset is skipped; reset, scoped-elsewhere and under-quota windows are not', () => {
+  const reset = new Date(5000).toISOString();
+  const cases = [
+    { windows: [{ id: 'primary', usedPercent: 100, resetsAt: reset }], now: 1000, selected: false },
+    { windows: [{ id: 'primary', usedPercent: 100, resetsAt: reset }], now: 5000, selected: true },
+    { windows: [{ id: 'primary', usedPercent: 99, resetsAt: reset }], now: 1000, selected: true },
+    { windows: [{ id: 'primary', usedPercent: 100 }], now: 1000, selected: false },
+    { windows: [{ id: 'primary', usedPercent: 100, resetsAt: reset, modelIds: ['other'] }], now: 1000, selected: true },
+    { windows: [{ id: 'primary', usedPercent: 100, resetsAt: reset, modelIds: ['opus'] }], now: 1000, selected: false },
+    { windows: [{ id: 'seven_day_fable', usedPercent: 100, resetsAt: reset }], now: 1000, selected: true },
+    { windows: [{ id: 'seven_day_opus', usedPercent: 100, resetsAt: reset }], now: 1000, selected: false },
+  ];
+  for (const { windows, now, selected } of cases) {
+    const providers = [{ ...host('remote', 0).providers[0], driver: 'claudeAgent', usageLimits: { windows } }];
+    const res = choosePlacement(input, prefs, [host('remote', 0, { providers, receivedAt: now, resources: { ...host('remote', 0).resources, sampledAt: now } })], 'local', now);
+    assert.equal(res.status === 'selected', selected, JSON.stringify({ windows, now }));
+    if (!selected) assert.match(res.candidates[0].reason, /^quota exhausted until /);
+  }
+});
+
 test('remote worktree selects a healthy remote host without any sender capability flag', () => {
   const result = choosePlacement({ ...input, isolation: 'worktree' }, prefs, [host('local', .99), host('remote', 0)], 'local', 1000);
   assert.equal(result.status, 'selected', result.candidates.find(c => c.environmentId === 'remote')?.reason);
