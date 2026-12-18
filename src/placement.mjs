@@ -172,6 +172,41 @@ function evaluateT3FallbackCandidate(host, weight, pending, now, cfg = DEFAULT_S
   return { eligible: score > 0, score, capacityBlocked: false, degraded: true, ...metrics, memShare: Number(memShare.toFixed(3)), reason: null };
 }
 
+const scopeToken = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+
+// Whether T3's usageLimits windows bar `model` on this provider right now. Mirrors T3's
+// exhaustedUsageWindow: T3 parks delegated launches against such a provider until the window resets.
+function windowAppliesToModel(w, driver, model) {
+  if (w.modelIds && !w.modelIds.includes(model)) return false;
+  if (w.providerIds && !w.providerIds.includes(model.split('/')[0])) return false;
+  // Claude scopes weekly windows to a model family by id (seven_day_fable bars only models naming "fable").
+  if (driver === 'claudeAgent' && w.id.startsWith('seven_day_')) return scopeToken(model).includes(w.id.slice('seven_day_'.length));
+  // Antigravity splits its windows between the gemini and third-party families.
+  if (driver === 'antigravity') {
+    const family = /^(gemini|3p)-/.exec(w.id)?.[1];
+    const modelFamily = /^(gemini|claude|gpt)-/.exec(model)?.[1];
+    if (family && modelFamily) return (family === 'gemini') === (modelFamily === 'gemini');
+  }
+  return true;
+}
+
+export function quotaExhaustedUntil(provider, model, now) {
+  const windows = provider.usageLimits?.windows ?? [];
+  // Claude's monthly spend cap is not a hard stop while its session or weekly windows are reported.
+  const hasClaudeRate = provider.driver === 'claudeAgent' && windows.some(w => w.id === 'five_hour' || w.id === 'seven_day');
+  const blocking = windows.filter(w => {
+    if (hasClaudeRate && w.id === 'monthly_spend') return false;
+    if (!(w.usedPercent >= 100) || !windowAppliesToModel(w, provider.driver, model)) return false;
+    const reset = Date.parse(w.resetsAt ?? '');
+    return !Number.isFinite(reset) || reset > now;
+  });
+  if (blocking.length === 0) return null;
+  // Every blocking window must reset before the model is usable again. A window with no readable
+  // reset time bars it until the next probe says otherwise.
+  const resets = blocking.map(w => Date.parse(w.resetsAt ?? '')).filter(Number.isFinite);
+  return resets.length ? new Date(Math.max(...resets)).toISOString() : 'next probe';
+}
+
 export function choosePlacement(input, preferences, hosts, localId, now = Date.now(), options = {}) {
   if (!preferences.loadBalancingEnabled) {
     return { status: 'disabled', reason: 'T3 automatic load balancing is disabled in the saved client preferences.' };
@@ -205,6 +240,8 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
       reason = 'provider not eligible';
     }
     if (!reason && !provider.models.includes(input.model)) reason = 'requested model not advertised';
+    const quotaUntil = reason ? null : quotaExhaustedUntil(provider, input.model, now);
+    if (quotaUntil) reason = `quota exhausted until ${quotaUntil}`;
 
     if (reason) {
       return {

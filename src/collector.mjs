@@ -91,12 +91,17 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
       projects: shell.projects.filter(p => p.archivedAt === null).map(p => ({ id: p.id, repository: p.repositoryIdentity?.canonicalKey })),
       providers: config.providers.map(p => ({
         instanceId: p.instanceId,
+        driver: p.driver,
         enabled: p.enabled,
         installed: p.installed,
         status: p.status,
         auth: p.auth?.status,
         availability: p.availability,
         models: p.models.flatMap(m => [m.slug, ...(m.aliases ?? [])]),
+        // Only the exhaustion facts leave the collector; labels and credit details stay behind.
+        usageLimits: p.usageLimits && {
+          windows: (p.usageLimits.windows ?? []).map(w => ({ id: w.id, usedPercent: w.usedPercent, resetsAt: w.resetsAt, modelIds: w.modelIds, providerIds: w.providerIds })),
+        },
       })),
       projectOverrides: Object.fromEntries(
         Object.entries(config.settings.projectSettingsOverrides).map(([id, value]) => [
