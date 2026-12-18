@@ -27,6 +27,26 @@ test('end-to-end: MCP lists and calls placement, then honours changed preference
   assert.equal(disabled.structuredContent.status, 'disabled');
 });
 
+test('end-to-end: a configured role ladder falls past a rung no host can serve, and bad selections are rejected', async t => {
+  const f = await fixture(t);
+  const config = JSON.parse(await readFile(f.configPath, 'utf8'));
+  config.ladders = { builder: ['codex:other:high', 'claudeAgent:opus:medium'] };
+  await writeFile(f.configPath, JSON.stringify(config));
+  const transport = new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL('../src/server.mjs', import.meta.url))], env: { ...process.env, T3_PLACEMENT_CONFIG: f.configPath }, stderr: 'pipe' });
+  const client = new Client({ name: 'ladder-test', version: '1' });
+  t.after(() => client.close());
+  await client.connect(transport);
+  const base = { repository: 'github.com/example/app', isolation: 'shared' };
+  const res = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder' } });
+  assert.equal(res.structuredContent.status, 'selected');
+  assert.deepEqual([res.structuredContent.target.providerInstanceId, res.structuredContent.target.effort], ['claudeAgent', 'medium']);
+  assert.equal(res.structuredContent.skipped[0].rung, 'codex:other:high');
+  const both = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder', providerInstanceId: 'claudeAgent', model: 'opus' } });
+  assert.equal(both.isError, true);
+  const unknown = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'nobody' } });
+  assert.equal(unknown.isError, true);
+});
+
 test('end-to-end: remote worktrees select a remote host without sender capability and accept deprecated dispatchMode', async t => {
   const local = await fixture(t);
   const remote = await fixture(t, { environmentId: 'remote' });

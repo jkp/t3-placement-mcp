@@ -366,3 +366,30 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     candidates: diagnostics,
   };
 }
+
+// Walks the rungs in order and returns the first one with an eligible host that has capacity,
+// recording why each earlier rung was passed over.
+export function choosePlacementLadder(input, rungs, skipped, ...rest) {
+  const passedOver = [...skipped];
+  let last = null;
+  let retryAfterSeconds;
+  for (const rung of rungs) {
+    const res = choosePlacement({ ...input, providerInstanceId: rung.providerInstanceId, model: rung.model }, ...rest);
+    if (res.status === 'disabled') return res;
+    if (res.status === 'selected') {
+      return { ...res, target: { ...res.target, ...(rung.effort ? { effort: rung.effort } : {}) }, rung: rung.text, skipped: passedOver };
+    }
+    last = res;
+    retryAfterSeconds ??= res.retryAfterSeconds;
+    passedOver.push({
+      rung: rung.text,
+      reason: res.candidates.map(c => `${c.label}: ${c.reason ?? 'not selected'}`).join('; '),
+      ...(res.retryAfterSeconds ? { capacityBlocked: true } : {}),
+    });
+  }
+  return {
+    ...(last ?? { status: 'unavailable', reason: 'No eligible rung. Defer the launch; do not silently fall back locally.', candidates: [] }),
+    ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+    skipped: passedOver,
+  };
+}
