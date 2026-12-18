@@ -54,6 +54,9 @@ test('end-to-end: a configured role ladder falls past a rung no host can serve, 
   assert.equal(both.isError, true);
   const unknown = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'nobody' } });
   assert.equal(unknown.isError, true);
+  await writeFile(join(f.root, 'cooldowns.json'), '{not json');
+  const corrupt = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder' } });
+  assert.equal(corrupt.structuredContent.status, 'selected', 'an unreadable cooldown file must not stop placement');
 });
 
 test('end-to-end: remote worktrees select a remote host without sender capability and accept deprecated dispatchMode', async t => {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -112,6 +112,21 @@ test('integration: cooldowns persist 0600, default to a bounded window, honour u
   assert.equal(activeCooldown(early, { providerInstanceId: 'codex', model: 'other', environmentId: 'tkol' }), undefined);
 
   assert.deepEqual((await store.active(6000)).map(c => c.model), ['m']);
-  assert.equal(JSON.parse(await readFile(file, 'utf8')).length, 1);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).length, 2, 'reads leave the file alone');
+  await store.report({ providerInstanceId: 'codex', model: 'next', reason: 'x', now: 6000 });
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).map(c => c.model), ['m', 'next'], 'the next write prunes the expired entry');
   assert.deepEqual(await store.active(1000 + 24 * 3600 * 1000), []);
+
+  const far = await store.report({ ...target, reason: 'typo', until: '2999-01-01T00:00:00Z', now: 1000 });
+  assert.ok(far.expiresAt < Date.parse('2999-01-01T00:00:00Z'));
+  assert.deepEqual(await store.active(1000 + 30 * 24 * 3600 * 1000), []);
+});
+
+test('integration: reading cooldowns takes no lock and writes nothing, so a missing or read-only state dir reads as empty', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-cool-'));
+  t.after(async () => { await chmod(dir, 0o700); await rm(dir, { recursive: true, force: true }); });
+  assert.deepEqual(await new CooldownStore(join(dir, 'missing', 'cooldowns.json')).active(1000), []);
+  await assert.rejects(stat(join(dir, 'missing')), { code: 'ENOENT' });
+  await chmod(dir, 0o500);
+  assert.deepEqual(await new CooldownStore(join(dir, 'cooldowns.json')).active(1000), []);
 });

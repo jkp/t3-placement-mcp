@@ -333,7 +333,11 @@ export async function choose(input, configPath) {
 
   const evaluateAndMaybeReserve = async () => {
     const evalNow = Date.now();
-    const cooldowns = await getCooldownStore(resolvedConfigPath, config).active(evalNow);
+    // Cooldowns are advisory: a broken store must not take placement down.
+    const cooldowns = await getCooldownStore(resolvedConfigPath, config).active(evalNow).catch(error => {
+      console.error(`t3-placement: ignoring cooldowns, store unreadable: ${sanitizeErrorMessage(error)}`);
+      return [];
+    });
     const activeThreadsByHost = new Map();
     for (const h of hosts) {
       if (Array.isArray(h.nicely?.active_threads) && h.nicely.active_threads.length > 0) {
