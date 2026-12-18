@@ -18,7 +18,7 @@ export const inputSchema = z.object({
   ladder: z.array(rungSchema).min(1).optional().describe('Explicit ordered rungs, each provider:model[:effort]'),
   exclude: z.array(rungSchema).optional().describe('Rungs to skip, matched on provider and model (e.g. one that just failed to launch)'),
   excludeFamilies: z.array(z.string().min(1)).optional().describe('Provider families to skip, e.g. the builder\'s family when choosing a reviewer; claude and claudeAgent are the same family'),
-  isolation: z.enum(['shared', 'worktree']).describe('worktree is delegated natively by T3 to the selected host; shared uses an existing checkout'),
+  isolation: z.enum(['shared', 'worktree']).describe('worktree is delegated natively by T3 to the selected host, which may first need the repository cloned (needsClone); shared uses an existing checkout'),
   senderEnvironmentId: z.string().min(1).optional().describe('Environment ID of the calling coordinator (defaults to localEnvironmentId in server config; pass when calling a shared placement server from another host)'),
   workload: z.enum(['build', 'light']).optional().describe('Pending CPU/MB reservation profile: build (default for worktree) or light (default for shared)'),
   hostAffinity: z.enum(['any', 'local']).optional().describe('Set local when a slice depends on local unpublished commits or host-local binary assets (e.g. cached PNGs)'),
@@ -57,6 +57,7 @@ const configSchema = z.object({
   }).optional().describe('Used when preferencesFile is absent: a headless worker has no desktop client-settings.json'),
   localEnvironmentId: z.string().min(1),
   ladders: z.record(z.string().min(1), z.array(rungSchema).min(1)).optional().describe('Role name to ordered rungs, each provider:model[:effort]; replaces a built-in default of the same name'),
+  cloneRoot: z.string().min(1).optional().describe('Directory a cold host clones a repository into (default ~/Development); a host entry may override it'),
   reservationsFile: z.string().min(1).nullable().optional(),
   cooldownsFile: z.string().min(1).optional().describe('Launch-failure cooldowns; defaults to cooldowns.json beside the reservations file, or beside this config'),
   decisionsLogFile: z.string().min(1).nullable().optional(),
@@ -81,6 +82,7 @@ const configSchema = z.object({
     memPsiCriticalPct: z.number().positive().max(100).optional(),
     t3FallbackPenalty: z.number().positive().max(1).optional(),
     localPreferenceFactor: z.number().min(1).max(10).optional(),
+    coldClonePenalty: z.number().positive().max(1).optional(),
     retryAfterSeconds: z.number().int().positive().optional(),
   }).optional(),
   hosts: z.array(z.object({
@@ -92,6 +94,7 @@ const configSchema = z.object({
     sessionFile: z.string().min(1),
     reachableFrom: z.array(z.string().min(1)).optional().describe('Sender environment IDs with a T3 link to this host; omit when every sender can reach it'),
     baseDir: z.string().optional(),
+    cloneRoot: z.string().min(1).optional(),
     t3TimeoutMs: z.number().int().positive().optional(),
   })).min(1),
 }).refine(c => c.preferencesFile || c.loadBalancing, 'Set preferencesFile or loadBalancing');
@@ -323,7 +326,7 @@ export async function choose(input, configPath) {
       return hostEntry;
     }
   }));
-  const hosts = collected.map((entry, i) => ({ ...entry, reachableFrom: config.hosts[i].reachableFrom }));
+  const hosts = collected.map((entry, i) => ({ ...entry, reachableFrom: config.hosts[i].reachableFrom, cloneRoot: config.hosts[i].cloneRoot ?? config.cloneRoot }));
 
   const workload = input.workload ?? (input.isolation === 'worktree' ? 'build' : 'light');
   const estimates = {
@@ -397,6 +400,7 @@ export async function choose(input, configPath) {
       status: result.status,
       selectedEnvironmentId: result.target?.environmentId ?? null,
       selectedLabel: result.label ?? null,
+      needsClone: result.needsClone ?? null,
       loadSource: result.loadSource ?? null,
       singleHostRepo: result.singleHostRepo ?? null,
       retryAfterSeconds: result.retryAfterSeconds ?? null,

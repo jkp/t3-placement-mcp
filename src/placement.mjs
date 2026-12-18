@@ -14,8 +14,12 @@ export const DEFAULT_SCORING_CONFIG = {
   memPsiCriticalPct: 20,
   t3FallbackPenalty: 0.5,
   localPreferenceFactor: 1.25,
+  // A cold host must offer twice a warm host's headroom to win: the clone and first install cost minutes once.
+  coldClonePenalty: 0.5,
   retryAfterSeconds: 120,
 };
+
+export const DEFAULT_CLONE_ROOT = '~/Development';
 
 export function parseMemPressure(raw, cfg = DEFAULT_SCORING_CONFIG) {
   if (!raw || typeof raw !== 'string') return { level: 'ok', factor: 1.0, reason: null };
@@ -228,15 +232,18 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     const weight = preferences.loadBalancingWeights[host.environmentId] ?? 50;
     const projects = host.projects?.filter(p => p.repository === input.repository) ?? [];
     const project = projects.length === 1 ? projects[0] : null;
+    // A new worktree can start from a fresh clone; shared and local work need the existing checkout.
+    const cold = projects.length === 0 && input.isolation === 'worktree' && hostAffinity !== 'local';
+    const scoreWeight = cold ? weight * cfg.coldClonePenalty : weight;
     const provider = host.providers?.find(p => p.instanceId === input.providerInstanceId);
-    const enabled = project && (host.projectOverrides?.[project.id]?.providerInstances?.[input.providerInstanceId]?.enabled ?? provider?.enabled);
+    const enabled = (project && host.projectOverrides?.[project.id]?.providerInstances?.[input.providerInstanceId]?.enabled) ?? provider?.enabled;
     const pending = pendingMap.get(host.environmentId) ?? { cpus: 0, memMb: 0, count: 0 };
 
     let reason = host.error;
     if (!reason && host.reachableFrom && host.environmentId !== senderId && !host.reachableFrom.includes(senderId)) reason = 'host not reachable from sender';
     if (!reason && hostAffinity === 'local' && host.environmentId !== senderId) reason = 'host affinity restricted to local host';
     if (!reason && weight === 0) reason = 'manual-only weight';
-    if (!reason && !project) reason = projects.length > 1 ? 'ambiguous project matches' : 'repository not registered';
+    if (!reason && !project && !cold) reason = projects.length > 1 ? 'ambiguous project matches' : 'repository not registered';
     if (!reason && (!provider || !enabled || !provider.installed || provider.status === 'error' || provider.auth === 'unauthenticated' || provider.availability === 'unavailable')) {
       reason = 'provider not eligible';
     }
@@ -248,7 +255,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
 
     if (reason) {
       return {
-        ...host, project, weight, eligible: false, capacityBlocked: false, degraded: false, reason,
+        ...host, project, cold, weight, eligible: false, capacityBlocked: false, degraded: false, reason,
         loadSource: host.nicely ? 'nicely' : 't3',
         score: null, headroom: null, pending,
       };
@@ -257,10 +264,10 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     if (useProjectedScorer) {
       const loadSource = host.nicely ? 'nicely' : 't3_fallback';
       const evalResult = host.nicely
-        ? evaluateNicelyCandidate(host.nicely, weight, pending, now, cfg, workloadEstimate)
-        : evaluateT3FallbackCandidate(host, weight, pending, now, cfg, workloadEstimate);
+        ? evaluateNicelyCandidate(host.nicely, scoreWeight, pending, now, cfg, workloadEstimate)
+        : evaluateT3FallbackCandidate(host, scoreWeight, pending, now, cfg, workloadEstimate);
       return {
-        ...host, project, weight,
+        ...host, project, cold, weight,
         eligible: evalResult.eligible,
         capacityBlocked: evalResult.capacityBlocked === true,
         degraded: evalResult.degraded === true,
@@ -277,7 +284,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     const staleOrMissing = !r || r.cpuUtilization === null || now - sampleTs > 15_000;
     const eligible = !staleOrMissing && chooseLoadBalancedEnvironment([{ ...host, weight }], now) !== null;
     return {
-      ...host, project, weight, eligible,
+      ...host, project, cold, weight, scoreWeight, eligible,
       capacityBlocked: !staleOrMissing && !eligible,
       degraded: false,
       reason: eligible
@@ -309,7 +316,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
       }
     }
   } else {
-    selectedId = chooseLoadBalancedEnvironment(candidates.filter(c => c.eligible), now);
+    selectedId = chooseLoadBalancedEnvironment(candidates.filter(c => c.eligible).map(c => ({ ...c, weight: c.scoreWeight })), now);
   }
 
   const selected = candidates.find(c => c.environmentId === selectedId);
@@ -318,6 +325,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     label: c.label,
     weight: c.weight,
     eligible: c.eligible,
+    needsClone: c.cold,
     reason: c.reason,
     loadSource: c.loadSource,
     ...(c.nicelyError ? { nicelyError: c.nicelyError } : {}),
@@ -334,6 +342,7 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     ...(c.nicely ? { nicely: c.nicely } : {}),
   }));
 
+  // Counts hosts with the repository registered; a cold host is not one until it is cloned.
   const registeredRepoHostCount = candidates.filter(c => Boolean(c.project)).length;
   const singleHostRepo = registeredRepoHostCount === 1;
 
@@ -352,10 +361,12 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     status: 'selected',
     target: {
       environmentId: selectedId,
-      projectId: selected.project.id,
+      projectId: selected.project?.id ?? null,
       providerInstanceId: input.providerInstanceId,
       model: input.model,
     },
+    needsClone: selected.cold,
+    ...(selected.cold ? { clone: cloneInstructions(input.repository, selected.cloneRoot ?? DEFAULT_CLONE_ROOT) } : {}),
     isolation: input.isolation,
     dispatchVia: 'delegate_task',
     loadSource: selected.loadSource,
@@ -368,6 +379,12 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
       : 'A placement recommendation is not a capacity reservation. Re-query immediately before delegation. Shared isolation uses the existing checkout.',
     candidates: diagnostics,
   };
+}
+
+// What t3_project_clone and t3_project_create need on the selected host before delegate_task.
+function cloneInstructions(repository, cloneRoot) {
+  const title = repository.split('/').pop();
+  return { repository, remoteUrl: `https://${repository}.git`, destinationPath: `${cloneRoot.replace(/\/+$/, '')}/${title}`, title };
 }
 
 // Walks the rungs in order and returns the first one with an eligible host that has capacity,

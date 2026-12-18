@@ -23,6 +23,15 @@ test('end-to-end: MCP lists and calls placement, then honours changed preference
   const args = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
   const result = await client.callTool({ name: 'choose_delegate_environment', arguments: args });
   assert.equal(result.structuredContent.target.environmentId, 'local');
+  assert.equal(result.structuredContent.needsClone, false);
+  const unregistered = { ...args, repository: 'github.com/example/other' };
+  assert.equal((await client.callTool({ name: 'choose_delegate_environment', arguments: unregistered })).structuredContent.status, 'unavailable');
+  const config = JSON.parse(await readFile(f.configPath, 'utf8'));
+  await writeFile(f.configPath, JSON.stringify({ ...config, cloneRoot: '/srv/src' }));
+  const cold = (await client.callTool({ name: 'choose_delegate_environment', arguments: { ...unregistered, isolation: 'worktree' } })).structuredContent;
+  assert.equal(cold.status, 'selected');
+  assert.deepEqual([cold.target.environmentId, cold.target.projectId, cold.needsClone], ['local', null, true]);
+  assert.deepEqual(cold.clone, { repository: 'github.com/example/other', remoteUrl: 'https://github.com/example/other.git', destinationPath: '/srv/src/other', title: 'other' });
   await writeFile(f.prefsPath, JSON.stringify({ loadBalancingEnabled: false, loadBalancingWeights: {} }));
   const disabled = await client.callTool({ name: 'choose_delegate_environment', arguments: args });
   assert.equal(disabled.structuredContent.status, 'disabled');

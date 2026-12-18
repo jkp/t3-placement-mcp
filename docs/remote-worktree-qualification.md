@@ -26,6 +26,6 @@ Qualified on Wednesday, December 16, 2026 (`12/16/2026`). A stock T3 build deleg
 ## Limits
 
 - One probe, one host pair, and a trivial read-only task (it printed its hostname, working directory and Git HEAD). It does not exercise a long-running build, cancellation, or recovery from a network outage.
-- The repository must be registered as a T3 project on the target host; otherwise T3 refuses at launch, as attempt 1 shows. Placement already excludes such hosts (`repository not registered`).
+- The repository must be registered as a T3 project on the target host; otherwise T3 refuses at launch, as attempt 1 shows. Placement now returns such a host for a worktree with `needsClone: true` and the clone steps (see the README); it still excludes them for shared or local work (`repository not registered`).
 - Attempt 2 was run in a different repository (`github.com/jkp/coord`) from this one, because `github.com/jkp/t3-placement-mcp` is not registered on orchestra.
 - Placement is advisory.
