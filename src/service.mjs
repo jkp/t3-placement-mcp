@@ -217,11 +217,12 @@ async function fetchFreshT3Host(host, cacheKey, eligibilityTtlMs, errorCacheTtlM
   return promise;
 }
 
-async function collectT3Host(host, { useEligibilityCache, eligibilityTtlMs, errorCacheTtlMs, now }) {
+async function collectT3Host(host, { useEligibilityCache, eligibilityTtlMs, errorCacheTtlMs, now, repository }) {
   const cacheKey = `${host.environmentId}:${host.t3Origin ?? host.ssh ?? host.baseDir ?? ''}:${host.sessionFile}`;
   if (useEligibilityCache && eligibilityTtlMs > 0) {
     const cached = eligibilityCache.get(cacheKey);
-    if (cached && now - cached.cachedAt < eligibilityTtlMs) {
+    // A cached miss is not trusted: the repository may have just been cloned and registered there.
+    if (cached && now - cached.cachedAt < eligibilityTtlMs && cached.eligibility.projects?.some(p => p.repository === repository)) {
       return { ...cached.eligibility, resources: null, receivedAt: null, fromEligibilityCache: true };
     }
   }
@@ -282,6 +283,7 @@ export async function choose(input, configPath) {
         eligibilityTtlMs,
         errorCacheTtlMs,
         now,
+        repository: input.repository,
       });
       return { host, entry: { ...value, nicelyConfigured: hasNicely }, eligibilityTtlMs, skipNicely: false };
     } catch (error) {

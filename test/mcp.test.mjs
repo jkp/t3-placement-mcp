@@ -257,3 +257,28 @@ test('a worker with no desktop client-settings places from weights inline in its
   await writeFile(f.configPath, JSON.stringify({ ...config, loadBalancing: { enabled: true, weights: { local: 0 } } }));
   assert.equal((await choose(args, f.configPath)).status, 'unavailable');
 });
+
+test('a host whose cached projects lack the repository is read again, so a just-registered clone is used rather than cloned twice', async t => {
+  const { choose } = await import('../src/service.mjs');
+  const repositories = [];
+  const f = await fixture(t, { repositories });
+  const nicelyServer = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({
+      schema_version: 1, host: 'local', ts_ms: Date.now(), cpus_nominal: 24, cpus_pool: 21, cpus_used: 0, cores_busy: 1.5,
+      mem_budget_mb: 23873, mem_reserved_mb: 0, mem_avail_mb: 20500, mem_pressure: 'psi 0.01%', mem_backstop: false,
+      running: 0, queued: 0, queue_oldest_age_s: 0, active_threads: [],
+    }));
+  });
+  await new Promise(resolve => nicelyServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => nicelyServer.close(resolve)));
+  const config = JSON.parse(await readFile(f.configPath, 'utf8'));
+  config.reservationsFile = null;
+  config.hosts[0].nicelyStatusUrl = `http://127.0.0.1:${nicelyServer.address().port}/v1/status`;
+  await writeFile(f.configPath, JSON.stringify(config));
+  const args = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'worktree' };
+  assert.equal((await choose(args, f.configPath)).needsClone, true);
+  repositories.push(args.repository);
+  const warm = await choose(args, f.configPath);
+  assert.deepEqual([warm.needsClone, warm.target.projectId], [false, 'project']);
+});
