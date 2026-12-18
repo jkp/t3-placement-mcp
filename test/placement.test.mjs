@@ -361,7 +361,7 @@ test('by default a worktree may go to a host without the repository (cold), comp
     assert.equal(warmIdler.clone, undefined, name);
     assert.deepEqual(warmIdler.candidates.map(c => [c.environmentId, c.needsClone]), [['warm', false], ['cold', true]], name);
 
-    // Swap the loads and the cold host wins with no handicap for the clone: target carries no project and says how to clone.
+    // Swap the loads and the cold host wins, with nothing deducted for the clone. Its target has no project and carries the clone steps.
     const idle = choosePlacement(wt, eqPrefs, [warm(10, 1), cold(12, 1.2)], 'elsewhere', 1000);
     assert.equal(idle.target?.environmentId, 'cold', name);
     assert.equal(idle.target.projectId, null, name);
