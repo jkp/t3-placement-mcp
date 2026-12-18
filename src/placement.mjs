@@ -232,8 +232,8 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     const weight = preferences.loadBalancingWeights[host.environmentId] ?? 50;
     const projects = host.projects?.filter(p => p.repository === input.repository) ?? [];
     const project = projects.length === 1 ? projects[0] : null;
-    // A new worktree can start from a fresh clone; shared and local work need the existing checkout.
-    const cold = projects.length === 0 && input.isolation === 'worktree' && hostAffinity !== 'local';
+    // Opt-in: a new worktree can start from a fresh clone; shared and local work need the existing checkout.
+    const cold = input.allowClone === true && projects.length === 0 && input.isolation === 'worktree' && hostAffinity !== 'local';
     const scoreWeight = cold ? weight * cfg.coldClonePenalty : weight;
     const provider = host.providers?.find(p => p.instanceId === input.providerInstanceId);
     const enabled = (project && host.projectOverrides?.[project.id]?.providerInstances?.[input.providerInstanceId]?.enabled) ?? provider?.enabled;

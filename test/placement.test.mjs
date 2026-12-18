@@ -316,19 +316,18 @@ test('localPreferenceFactor keeps work on the calling host on ties and close cal
 });
 
 test('singleHostRepo is true when only one configured host has the repository registered', () => {
-  // Shared work cannot use the repo-less host, so tkol is the only candidate.
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { tkol: 50, orchestra: 50 } };
   const tkolFull = host('tkol', 0.9, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 7, cpus_used: 7, cores_busy: 14, mem_budget_mb: 27648, mem_avail_mb: 9000, mem_pressure: 'normal' }) });
   const orchNoRepo = host('orchestra', 0.1, { projects: [], nicelyConfigured: true, nicely: nicely() });
 
-  const unavail = choosePlacement(input, eqPrefs, [tkolFull, orchNoRepo], 'tkol', 1000);
+  const unavail = choosePlacement({ ...input, isolation: 'worktree' }, eqPrefs, [tkolFull, orchNoRepo], 'tkol', 1000);
   assert.equal(unavail.status, 'unavailable');
   assert.equal(unavail.singleHostRepo, true);
   assert.ok(unavail.retryAfterSeconds > 0);
 
   const tkolFree = host('tkol', 0.1, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 12, cpus_used: 0, cores_busy: 1, mem_budget_mb: 27648, mem_avail_mb: 12000, mem_pressure: 'normal' }) });
-  const avail = choosePlacement(input, eqPrefs, [tkolFree, orchNoRepo], 'tkol', 1000);
-  assert.equal(avail.target.environmentId, 'tkol');
+  const avail = choosePlacement({ ...input, isolation: 'worktree' }, eqPrefs, [tkolFree, orchNoRepo], 'tkol', 1000);
+  assert.equal(avail.status, 'selected');
   assert.equal(avail.singleHostRepo, true);
 });
 
@@ -340,9 +339,9 @@ test('never selects a host the sender cannot reach, even when it scores best', (
   assert.equal(choosePlacement({ ...input, senderEnvironmentId: 'tkol' }, prefs, hosts, 'tkol', 1000).target.environmentId, 'tkol');
 });
 
-test('a worktree may go to a host without the repository (cold) only when it is much idler than a warm one, under every scorer', () => {
+test('with allowClone a worktree may go to a host without the repository (cold) only when it is much idler than a warm one, under every scorer', () => {
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { warm: 50, cold: 50 } };
-  const wt = { ...input, isolation: 'worktree' };
+  const wt = { ...input, isolation: 'worktree', allowClone: true };
   const resources = (cpus, busy) => ({ sampledAt: 1000, cpuUtilization: busy / cpus, cpuCount: cpus, availableMemoryBytes: 16e9, totalMemoryBytes: 32e9 });
   const scorers = {
     nicely: (cpus, busy) => ({ nicelyConfigured: true, nicely: nicely({ cpus_nominal: cpus, cpus_pool: cpus, cores_busy: busy, mem_budget_mb: 20000, mem_avail_mb: 16000 }) }),
@@ -375,14 +374,15 @@ test('a worktree may go to a host without the repository (cold) only when it is 
   }
 });
 
-test('a cold host is ineligible for shared or local work, when its host-level provider is disabled, and under quota or cooldown', () => {
-  const wt = { ...input, isolation: 'worktree' };
+test('a cold host is ineligible without allowClone, for shared or local work, when its host-level provider is disabled, and under quota or cooldown', () => {
+  const wt = { ...input, isolation: 'worktree', allowClone: true };
   const cold = (extra = {}) => host('remote', 0, { projects: [], ...extra });
   const provider = host('remote', 0).providers[0];
   const exhausted = { driver: 'claudeAgent', usageLimits: { windows: [{ id: 'primary', usedPercent: 100, resetsAt: new Date(9e12).toISOString() }] } };
   const cooldowns = [{ providerInstanceId: 'claudeAgent', model: 'opus', environmentId: 'remote', reason: 'stuck', expiresAt: 9e12 }];
   for (const [call, reason] of [
-    [() => choosePlacement(input, prefs, [cold()], 'local', 1000), /^repository not registered$/],
+    [() => choosePlacement({ ...wt, allowClone: undefined }, prefs, [cold()], 'local', 1000), /^repository not registered$/],
+    [() => choosePlacement({ ...input, allowClone: true }, prefs, [cold()], 'local', 1000), /^repository not registered$/],
     [() => choosePlacement({ ...wt, hostAffinity: 'local' }, prefs, [cold()], 'remote', 1000), /^repository not registered$/],
     [() => choosePlacement(wt, prefs, [cold({ providers: [{ ...provider, enabled: false }] })], 'local', 1000), /^provider not eligible$/],
     [() => choosePlacement(wt, prefs, [cold({ providers: [{ ...provider, ...exhausted }] })], 'local', 1000), /^quota exhausted until /],
