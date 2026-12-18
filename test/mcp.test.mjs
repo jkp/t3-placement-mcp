@@ -18,6 +18,7 @@ test('end-to-end: MCP lists and calls placement, then honours changed preference
     'choose_delegate_environment',
     'confirm_delegate_placement',
     'release_delegate_placement',
+    'report_delegate_launch_failure',
   ]);
   const args = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
   const result = await client.callTool({ name: 'choose_delegate_environment', arguments: args });
@@ -27,7 +28,7 @@ test('end-to-end: MCP lists and calls placement, then honours changed preference
   assert.equal(disabled.structuredContent.status, 'disabled');
 });
 
-test('end-to-end: a configured role ladder falls past a rung no host can serve, and bad selections are rejected', async t => {
+test('end-to-end: a configured role ladder falls past a rung no host can serve, honours reported launch failures, and bad selections are rejected', async t => {
   const f = await fixture(t);
   const config = JSON.parse(await readFile(f.configPath, 'utf8'));
   config.ladders = { builder: ['codex:other:high', 'claudeAgent:opus:medium'] };
@@ -41,6 +42,14 @@ test('end-to-end: a configured role ladder falls past a rung no host can serve, 
   assert.equal(res.structuredContent.status, 'selected');
   assert.deepEqual([res.structuredContent.target.providerInstanceId, res.structuredContent.target.effort], ['claudeAgent', 'medium']);
   assert.equal(res.structuredContent.skipped[0].rung, 'codex:other:high');
+  const report = (extra = {}) => client.callTool({ name: 'report_delegate_launch_failure', arguments: { providerInstanceId: 'claudeAgent', model: 'opus', reason: 'stuck in starting', ...extra } });
+  assert.equal((await report({ environmentId: 'elsewhere' })).structuredContent.recorded, true);
+  assert.equal((await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder' } })).structuredContent.status, 'selected');
+  assert.equal((await report({ until: '2000-01-01T00:00:00Z' })).isError, true);
+  assert.equal((await report()).structuredContent.recorded, true);
+  const cooled = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder' } });
+  assert.equal(cooled.structuredContent.status, 'unavailable');
+  assert.match(cooled.structuredContent.skipped[1].reason, /launch cooldown until .*: stuck in starting/);
   const both = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder', providerInstanceId: 'claudeAgent', model: 'opus' } });
   assert.equal(both.isError, true);
   const unknown = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'nobody' } });

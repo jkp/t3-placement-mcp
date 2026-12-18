@@ -1,5 +1,6 @@
 import { chooseLoadBalancedEnvironment } from '../vendor/load-balancing.ts';
 import { DEFAULT_WORKLOAD_ESTIMATES } from './reservations.mjs';
+import { activeCooldown } from './cooldowns.mjs';
 
 export const DEFAULT_SCORING_CONFIG = {
   minFreeCpus: 0.5,
@@ -242,6 +243,8 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     if (!reason && !provider.models.includes(input.model)) reason = 'requested model not advertised';
     const quotaUntil = reason ? null : quotaExhaustedUntil(provider, input.model, now);
     if (quotaUntil) reason = `quota exhausted until ${quotaUntil}`;
+    const cooled = reason ? null : activeCooldown(options.cooldowns, { providerInstanceId: input.providerInstanceId, model: input.model, environmentId: host.environmentId });
+    if (cooled) reason = `launch cooldown until ${new Date(cooled.expiresAt).toISOString()}: ${cooled.reason}`;
 
     if (reason) {
       return {

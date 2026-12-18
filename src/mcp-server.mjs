@@ -1,5 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/server';
-import { choose, confirmPlacement, releasePlacement, inputSchema, confirmInputSchema, releaseInputSchema } from './service.mjs';
+import { choose, confirmPlacement, releasePlacement, reportLaunchFailure, launchFailureInputSchema, inputSchema, confirmInputSchema, releaseInputSchema } from './service.mjs';
 
 export function createPlacementServer({ configPath } = {}) {
   const server = new McpServer({ name: 't3-placement', version: '0.2.0' });
@@ -44,6 +44,20 @@ export function createPlacementServer({ configPath } = {}) {
       return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
     } catch {
       return { isError: true, content: [{ type: 'text', text: 'Reservation release failed: check adapter configuration.' }] };
+    }
+  });
+
+  server.registerTool('report_delegate_launch_failure', {
+    description: 'Record that a delegate launch on a provider and model failed or never started (e.g. stuck in starting, usage_limit), so choose_delegate_environment skips that rung until the cooldown expires (default one hour). Then call choose_delegate_environment again.',
+    inputSchema: launchFailureInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, async input => {
+    try {
+      const result = await reportLaunchFailure(input, configPath);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+    } catch (error) {
+      const detail = error?.message === 'until must be a future timestamp' ? ` (${error.message})` : '';
+      return { isError: true, content: [{ type: 'text', text: `Launch failure report failed: check adapter configuration.${detail}` }] };
     }
   });
 

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ReservationStore, effectiveReservationFactor } from '../src/reservations.mjs';
+import { CooldownStore, activeCooldown } from '../src/cooldowns.mjs';
 
 test('unit: reservation holds full weight for first half of TTL then decays linearly to zero', () => {
   const entry = { createdAt: 1000, expiresAt: 11_000, cpus: 2.5, memMb: 3072 };
@@ -90,4 +91,27 @@ test('integration: two separate child processes reserving concurrently preserve 
   assert.equal(saved.length, 20);
   const repos = new Set(saved.map(e => e.repository));
   assert.equal(repos.size, 20);
+});
+
+test('integration: cooldowns persist 0600, default to a bounded window, honour until, and are pruned once expired', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-cool-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'cooldowns.json');
+  const store = new CooldownStore(file);
+  const target = { providerInstanceId: 'codex', model: 'm' };
+
+  await store.report({ ...target, reason: 'stuck in starting', now: 1000 });
+  await store.report({ providerInstanceId: 'codex', model: 'other', environmentId: 'orchestra', reason: 'usage_limit', until: new Date(5000).toISOString(), now: 1000 });
+  assert.equal((await stat(file)).mode & 0o077, 0);
+  await assert.rejects(store.report({ ...target, reason: 'x', until: new Date(500).toISOString(), now: 1000 }), /future/);
+
+  const early = await store.active(2000);
+  assert.equal(early.length, 2);
+  assert.ok(activeCooldown(early, { ...target, environmentId: 'tkol' }));
+  assert.ok(activeCooldown(early, { providerInstanceId: 'codex', model: 'other', environmentId: 'orchestra' }));
+  assert.equal(activeCooldown(early, { providerInstanceId: 'codex', model: 'other', environmentId: 'tkol' }), undefined);
+
+  assert.deepEqual((await store.active(6000)).map(c => c.model), ['m']);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).length, 1);
+  assert.deepEqual(await store.active(1000 + 24 * 3600 * 1000), []);
 });

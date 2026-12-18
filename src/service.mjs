@@ -7,6 +7,7 @@ import { collectLocal } from './collector.mjs';
 import { fetchNicelyStatus } from './nicely.mjs';
 import { choosePlacement, choosePlacementLadder } from './placement.mjs';
 import { DEFAULT_LADDERS, resolveRungs, rungSchema } from './ladders.mjs';
+import { CooldownStore } from './cooldowns.mjs';
 import { ReservationStore, DEFAULT_WORKLOAD_ESTIMATES } from './reservations.mjs';
 
 export const inputSchema = z.object({
@@ -34,6 +35,14 @@ export const releaseInputSchema = z.object({
   reservationId: z.string().min(1),
 });
 
+export const launchFailureInputSchema = z.object({
+  providerInstanceId: z.string().min(1),
+  model: z.string().min(1),
+  environmentId: z.string().min(1).optional().describe('Host the launch failed on; omit to cool the provider and model down everywhere'),
+  reason: z.string().min(1).max(200).describe('Why the launch failed, e.g. stuck in starting or usage_limit'),
+  until: z.string().datetime().optional().describe('ISO timestamp the provider and model may be tried again (default one hour from now)'),
+});
+
 const workloadEstimateSchema = z.object({
   cpus: z.number().nonnegative(),
   memMb: z.number().nonnegative(),
@@ -49,6 +58,7 @@ const configSchema = z.object({
   localEnvironmentId: z.string().min(1),
   ladders: z.record(z.string().min(1), z.array(rungSchema).min(1)).optional().describe('Role name to ordered rungs, each provider:model[:effort]; replaces a built-in default of the same name'),
   reservationsFile: z.string().min(1).nullable().optional(),
+  cooldownsFile: z.string().min(1).optional().describe('Launch-failure cooldowns; defaults to cooldowns.json beside the reservations file, or beside this config'),
   decisionsLogFile: z.string().min(1).nullable().optional(),
   http: z.object({
     allowedHosts: z.array(z.string().min(1)).optional(),
@@ -125,6 +135,11 @@ function resolveReservationsFile(resolvedConfigPath, config) {
   const anyNicely = config.hosts.some(h => Boolean(h.nicelyStatusUrl));
   if (!anyNicely) return null;
   return join(dirname(resolvedConfigPath), 'reservations.json');
+}
+
+function getCooldownStore(resolvedConfigPath, config) {
+  const reservationsFile = resolveReservationsFile(resolvedConfigPath, config);
+  return new CooldownStore(config.cooldownsFile ?? join(dirname(reservationsFile ?? resolvedConfigPath), 'cooldowns.json'));
 }
 
 function getReservationStore(reservationsFile) {
@@ -318,6 +333,7 @@ export async function choose(input, configPath) {
 
   const evaluateAndMaybeReserve = async () => {
     const evalNow = Date.now();
+    const cooldowns = await getCooldownStore(resolvedConfigPath, config).active(evalNow);
     const activeThreadsByHost = new Map();
     for (const h of hosts) {
       if (Array.isArray(h.nicely?.active_threads) && h.nicely.active_threads.length > 0) {
@@ -331,6 +347,7 @@ export async function choose(input, configPath) {
 
     const decision = choosePlacementLadder(input, rungs, skipped, preferences, hosts, config.localEnvironmentId, evalNow, {
       pendingDemandByHost,
+      cooldowns,
       scoringConfig: config.scoringConfig,
       workloadEstimate: estimates[workload],
     });
@@ -413,4 +430,12 @@ export async function releasePlacement(input, configPath) {
   const store = getReservationStore(resolveReservationsFile(resolvedConfigPath, config));
   if (!store) return { released: false, reservationId: parsed.reservationId, reason: 'reservations are disabled in adapter configuration' };
   return store.release(parsed);
+}
+
+export async function reportLaunchFailure(input, configPath) {
+  const resolvedConfigPath = resolveConfigPath(configPath);
+  const parsed = launchFailureInputSchema.parse(input);
+  const config = configSchema.parse(JSON.parse(await readFile(resolvedConfigPath, 'utf8')));
+  const entry = await getCooldownStore(resolvedConfigPath, config).report(parsed);
+  return { recorded: true, providerInstanceId: entry.providerInstanceId, model: entry.model, environmentId: entry.environmentId, until: new Date(entry.expiresAt).toISOString() };
 }
