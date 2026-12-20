@@ -8,6 +8,7 @@ import { fetchNicelyStatus } from './nicely.mjs';
 import { choosePlacement, choosePlacementLadder } from './placement.mjs';
 import { DEFAULT_LADDERS, resolveRungs, rungSchema } from './ladders.mjs';
 import { CooldownStore } from './cooldowns.mjs';
+import { createProvisioningReporter } from './fleet-report.mjs';
 import { ReservationStore, DEFAULT_WORKLOAD_ESTIMATES } from './reservations.mjs';
 
 export const inputSchema = z.object({
@@ -116,6 +117,7 @@ const resourcesSchema = z.object({
 const eligibilityCache = new Map();
 const errorCache = new Map();
 const inFlightCollections = new Map();
+const reportProvisioning = createProvisioningReporter();
 
 export function clearCaches() {
   eligibilityCache.clear();
@@ -186,6 +188,8 @@ async function fetchFreshT3Host(host, cacheKey, eligibilityTtlMs, errorCacheTtlM
           : await collectLocal({ sessionFile: host.sessionFile, baseDir: host.baseDir, timeoutMs });
       if (snapshot.environmentId !== host.environmentId) throw new Error('Host identity does not match configuration');
       resourcesSchema.parse(snapshot.resources);
+      // Not awaited: flagging a provisioning failure in coord must never delay or fail placement.
+      void reportProvisioning(snapshot);
       const receivedAt = Date.now();
       const entry = { ...snapshot, label: host.label, receivedAt };
       errorCache.delete(cacheKey);

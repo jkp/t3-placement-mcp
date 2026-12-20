@@ -84,19 +84,33 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
       rpc(socket, '1', 'server.getHostResources', timeoutMs),
     ]);
     // T3 sets lastErrorCode workspace_preparation_failed on a thread whose worktree it could not prepare
-    // (e.g. the checkout cannot git fetch origin); keep each project's newest such failure.
-    const provisionFailedAt = new Map();
+    // (e.g. the checkout cannot git fetch origin); keep each project's newest such failure, and when it
+    // last provisioned a worktree (dated by the worktree's first thread: subagents and forks share it).
+    const provisionFailed = new Map();
+    const worktreeCreated = new Map();
     for (const t of shell.threads ?? []) {
-      if (t.lastErrorCode !== 'workspace_preparation_failed') continue;
-      const at = Date.parse(t.latestRunRequestedAt ?? t.updatedAt);
-      if (at > (provisionFailedAt.get(t.projectId) ?? 0)) provisionFailedAt.set(t.projectId, at);
+      if (t.lastErrorCode === 'workspace_preparation_failed') {
+        const at = Date.parse(t.latestRunRequestedAt ?? t.updatedAt);
+        if (at > (provisionFailed.get(t.projectId)?.at ?? 0)) provisionFailed.set(t.projectId, { at, threadId: t.id });
+      } else if (t.worktreePath) {
+        const at = Date.parse(t.createdAt);
+        if (!(at >= worktreeCreated.get(t.worktreePath)?.at)) worktreeCreated.set(t.worktreePath, { projectId: t.projectId, at });
+      }
     }
+    const provisionedAt = new Map();
+    for (const { projectId, at } of worktreeCreated.values()) if (at > (provisionedAt.get(projectId) ?? 0)) provisionedAt.set(projectId, at);
     return {
       environmentId: config.environment.environmentId,
       label: config.hostname,
       serverVersion: serverVersion ?? config.serverVersion ?? null,
       resources,
-      projects: shell.projects.filter(p => p.archivedAt === null).map(p => ({ id: p.id, repository: p.repositoryIdentity?.canonicalKey, provisionFailedAt: provisionFailedAt.get(p.id) ?? null })),
+      projects: shell.projects.filter(p => p.archivedAt === null).map(p => ({
+        id: p.id,
+        repository: p.repositoryIdentity?.canonicalKey,
+        provisionFailedAt: provisionFailed.get(p.id)?.at ?? null,
+        provisionFailedThreadId: provisionFailed.get(p.id)?.threadId ?? null,
+        provisionedAt: provisionedAt.get(p.id) ?? null,
+      })),
       providers: config.providers.map(p => ({
         instanceId: p.instanceId,
         driver: p.driver,

@@ -178,7 +178,7 @@ export function parseCoordStatusKeys(stdout) {
 }
 
 /** `$COORD_BIN`, else the mise shim (as the coord hooks resolve it; daemons may lack mise on PATH), else `coord`. */
-function defaultCoordBin() {
+export function defaultCoordBin() {
   const explicit = process.env.COORD_BIN?.trim();
   if (explicit) return explicit;
   const shim = join(homedir(), '.local/share/mise/shims/coord');

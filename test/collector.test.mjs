@@ -15,16 +15,24 @@ test('integration: reads T3 APIs with a dedicated read-only session without retu
   assert.ok(!JSON.stringify(host).includes('synthetic-token'));
 });
 
-test('integration: reports each project\'s newest worktree provisioning failure and ignores other thread errors', async t => {
-  const failed = (latestRunRequestedAt, lastErrorCode = 'workspace_preparation_failed', projectId = 'project') => ({ projectId, lastErrorCode, latestRunRequestedAt, status: 'failed' });
+test('integration: reports each project\'s newest worktree provisioning failure and newest new worktree', async t => {
+  const failed = (id, latestRunRequestedAt, lastErrorCode = 'workspace_preparation_failed', projectId = 'project') => ({ id, projectId, lastErrorCode, latestRunRequestedAt, status: 'failed' });
+  const worktree = (createdAt, worktreePath, projectId = 'project') => ({ projectId, createdAt, worktreePath, lastErrorCode: null });
   const f = await fixture(t, { threads: [
-    failed('2026-12-20T05:33:59.256Z'),
-    failed('2026-12-20T08:39:04.187Z'),
-    failed('2026-12-20T09:00:00.000Z', 'usageLimitExceeded'),
-    failed('2026-12-20T10:00:00.000Z', 'workspace_preparation_failed', 'other-project'),
+    failed('a', '2026-12-20T05:33:59.256Z'),
+    failed('b', '2026-12-20T08:39:04.187Z'),
+    failed('c', '2026-12-20T09:00:00.000Z', 'usageLimitExceeded'),
+    failed('d', '2026-12-20T10:00:00.000Z', 'workspace_preparation_failed', 'other-project'),
+    worktree('2026-12-20T07:00:00.000Z', '/wt/one'),
+    // A subagent created later in an older worktree is not a new worktree.
+    worktree('2026-12-20T11:00:00.000Z', '/wt/old'),
+    worktree('2026-12-20T06:00:00.000Z', '/wt/old'),
+    worktree('2026-12-20T12:00:00.000Z', '/wt/other', 'other-project'),
   ] });
   const host = await collectLocal({ sessionFile: f.sessionFile, baseDir: f.root });
   assert.equal(host.projects[0].provisionFailedAt, Date.parse('2026-12-20T08:39:04.187Z'));
+  assert.equal(host.projects[0].provisionFailedThreadId, 'b');
+  assert.equal(host.projects[0].provisionedAt, Date.parse('2026-12-20T07:00:00.000Z'));
 });
 
 test('integration: RPC failure does not expose the credential', async t => {
