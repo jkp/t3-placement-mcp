@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { choosePlacement, choosePlacementLadder, evaluateNicelyCandidate } from '../src/placement.mjs';
+import { choosePlacement, choosePlacementLadder, evaluateNicelyCandidate, DEFAULT_SCORING_CONFIG } from '../src/placement.mjs';
 import { resolveRungs } from '../src/ladders.mjs';
 
 const input = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
@@ -400,7 +400,7 @@ test('a cold host is ineligible with allowClone false, for shared or local work,
 
 test('a failed worktree provisioning skips that host for worktrees of the repository until the window passes', () => {
   const wt = { ...input, isolation: 'worktree' };
-  const hour = 60 * 60 * 1000;
+  const hour = DEFAULT_SCORING_CONFIG.provisionFailureCooldownMs;
   const broken = provisionFailedAt => host('remote', 0, { projects: [{ id: 'remote-project', repository: input.repository, provisionFailedAt }] });
   const blocked = choosePlacement(wt, prefs, [host('local', .5), broken(1000 - hour + 1)], 'local', 1000);
   assert.equal(blocked.target?.environmentId, 'local');

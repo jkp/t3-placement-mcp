@@ -83,7 +83,8 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
       request('/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true'),
       rpc(socket, '1', 'server.getHostResources', timeoutMs),
     ]);
-    // T3 records a worktree whose checkout could not fetch as this code on the thread; keep each project's newest.
+    // T3 sets lastErrorCode workspace_preparation_failed on a thread whose worktree it could not prepare
+    // (e.g. the checkout cannot git fetch origin); keep each project's newest such failure.
     const provisionFailedAt = new Map();
     for (const t of shell.threads ?? []) {
       if (t.lastErrorCode !== 'workspace_preparation_failed') continue;
