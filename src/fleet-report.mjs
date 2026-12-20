@@ -30,14 +30,16 @@ export function createProvisioningReporter({ run = runCoordFleetReport, log = me
       const id = `${host} ${repo}`;
       const previous = marks.get(id);
       // The failed thread can leave T3's thread list; the remembered failure still lets a later worktree clear it.
-      const failedAt = project.provisionFailedAt ?? previous?.failedAt;
+      const { failedAt, threadId } = project.provisionFailedAt
+        ? { failedAt: project.provisionFailedAt, threadId: project.provisionFailedThreadId }
+        : previous ?? {};
       if (!failedAt) return;
       const name = `checkout:${repo}`;
       const mark = project.provisionedAt > failedAt
         ? ['--applied', `${name}=ok`]
-        : ['--failed', `${name}=${`${new Date(failedAt).toISOString()} ${project.provisionFailedThreadId ?? ''}`.trim().slice(0, 128)}`];
+        : ['--failed', `${name}=${`${new Date(failedAt).toISOString()} ${threadId ?? ''}`.trim().slice(0, 128)}`];
       if (previous?.mark === mark.join(' ')) return;
-      marks.set(id, { failedAt, mark: mark.join(' ') });
+      marks.set(id, { failedAt, threadId, mark: mark.join(' ') });
       try {
         await run(['--host', host, ...mark]);
       } catch (error) {

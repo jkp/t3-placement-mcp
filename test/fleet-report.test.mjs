@@ -24,7 +24,8 @@ test('flags a new provisioning failure once, retries after a coord error, and cl
   assert.deepEqual(calls, [flag, flag]);
   assert.equal(logs.length, 1);
 
-  // The failed thread left T3's list; a worktree created after the failure still clears it, once.
+  // The failed thread left T3's list: nothing to re-send, and a worktree created after the failure still clears it, once.
+  await report(snapshot({}));
   await report(snapshot({ provisionedAt: at('2026-12-20T09:00:00.000Z') }));
   await report(snapshot({ provisionedAt: at('2026-12-20T09:00:00.000Z') }));
   assert.deepEqual(calls.slice(2), ['--host dev-01 --applied checkout:jkp/coord=ok']);
