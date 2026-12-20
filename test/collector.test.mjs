@@ -15,6 +15,18 @@ test('integration: reads T3 APIs with a dedicated read-only session without retu
   assert.ok(!JSON.stringify(host).includes('synthetic-token'));
 });
 
+test('integration: reports each project\'s newest worktree provisioning failure and ignores other thread errors', async t => {
+  const failed = (latestRunRequestedAt, lastErrorCode = 'workspace_preparation_failed', projectId = 'project') => ({ projectId, lastErrorCode, latestRunRequestedAt, status: 'failed' });
+  const f = await fixture(t, { threads: [
+    failed('2026-12-20T05:33:59.256Z'),
+    failed('2026-12-20T08:39:04.187Z'),
+    failed('2026-12-20T09:00:00.000Z', 'usageLimitExceeded'),
+    failed('2026-12-20T10:00:00.000Z', 'workspace_preparation_failed', 'other-project'),
+  ] });
+  const host = await collectLocal({ sessionFile: f.sessionFile, baseDir: f.root });
+  assert.equal(host.projects[0].provisionFailedAt, Date.parse('2026-12-20T08:39:04.187Z'));
+});
+
 test('integration: RPC failure does not expose the credential', async t => {
   const f = await fixture(t, { failConfig: true });
   await assert.rejects(collectLocal({ sessionFile: f.sessionFile, baseDir: f.root }), /RPC rejected/);

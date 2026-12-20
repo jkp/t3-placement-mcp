@@ -15,6 +15,7 @@ export const DEFAULT_SCORING_CONFIG = {
   t3FallbackPenalty: 0.5,
   localPreferenceFactor: 1.25,
   retryAfterSeconds: 120,
+  provisionFailureCooldownMs: 60 * 60 * 1000,
 };
 
 export const DEFAULT_CLONE_ROOT = '~/Development';
@@ -249,6 +250,11 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     if (quotaUntil) reason = `quota exhausted until ${quotaUntil}`;
     const cooled = reason ? null : activeCooldown(options.cooldowns, { providerInstanceId: input.providerInstanceId, model: input.model, environmentId: host.environmentId });
     if (cooled) reason = `launch cooldown until ${new Date(cooled.expiresAt).toISOString()}: ${cooled.reason}`;
+    // A host whose checkout of this repository just failed to provision a worktree would fail the next one too.
+    const failedAt = project?.provisionFailedAt;
+    if (!reason && input.isolation === 'worktree' && failedAt && now - failedAt < cfg.provisionFailureCooldownMs) {
+      reason = `worktree provisioning failed at ${new Date(failedAt).toISOString()}; retry after ${new Date(failedAt + cfg.provisionFailureCooldownMs).toISOString()}`;
+    }
 
     if (reason) {
       return {

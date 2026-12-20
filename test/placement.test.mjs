@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { choosePlacement, choosePlacementLadder, evaluateNicelyCandidate } from '../src/placement.mjs';
+import { choosePlacement, choosePlacementLadder, evaluateNicelyCandidate, DEFAULT_SCORING_CONFIG } from '../src/placement.mjs';
 import { resolveRungs } from '../src/ladders.mjs';
 
 const input = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
@@ -396,4 +396,18 @@ test('a cold host is ineligible with allowClone false, for shared or local work,
   // A project-level override can only disable a registered project; with no project the host-level flag decides.
   const overridden = cold({ projectOverrides: { 'remote-project': { providerInstances: { claudeAgent: { enabled: false } } } } });
   assert.equal(choosePlacement(wt, prefs, [overridden], 'local', 1000).target?.projectId, null);
+});
+
+test('a failed worktree provisioning skips that host for worktrees of the repository until the window passes', () => {
+  const wt = { ...input, isolation: 'worktree' };
+  const hour = DEFAULT_SCORING_CONFIG.provisionFailureCooldownMs;
+  const broken = provisionFailedAt => host('remote', 0, { projects: [{ id: 'remote-project', repository: input.repository, provisionFailedAt }] });
+  const blocked = choosePlacement(wt, prefs, [host('local', .5), broken(1000 - hour + 1)], 'local', 1000);
+  assert.equal(blocked.target?.environmentId, 'local');
+  assert.match(blocked.candidates.find(c => c.environmentId === 'remote').reason, /^worktree provisioning failed at /);
+  // A shared checkout needs no fetch, and once the window passes the host is retried.
+  for (const [i, failedAt] of [[input, 1000 - hour + 1], [wt, 1000 - hour]]) {
+    assert.equal(choosePlacement(i, prefs, [host('local', .5), broken(failedAt)], 'local', 1000).target?.environmentId, 'remote');
+  }
+  assert.equal(choosePlacement(wt, prefs, [broken(990)], 'local', 1000, { scoringConfig: { provisionFailureCooldownMs: 5 } }).target?.environmentId, 'remote');
 });

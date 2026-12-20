@@ -83,12 +83,20 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
       request('/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true'),
       rpc(socket, '1', 'server.getHostResources', timeoutMs),
     ]);
+    // T3 sets lastErrorCode workspace_preparation_failed on a thread whose worktree it could not prepare
+    // (e.g. the checkout cannot git fetch origin); keep each project's newest such failure.
+    const provisionFailedAt = new Map();
+    for (const t of shell.threads ?? []) {
+      if (t.lastErrorCode !== 'workspace_preparation_failed') continue;
+      const at = Date.parse(t.latestRunRequestedAt ?? t.updatedAt);
+      if (at > (provisionFailedAt.get(t.projectId) ?? 0)) provisionFailedAt.set(t.projectId, at);
+    }
     return {
       environmentId: config.environment.environmentId,
       label: config.hostname,
       serverVersion: serverVersion ?? config.serverVersion ?? null,
       resources,
-      projects: shell.projects.filter(p => p.archivedAt === null).map(p => ({ id: p.id, repository: p.repositoryIdentity?.canonicalKey })),
+      projects: shell.projects.filter(p => p.archivedAt === null).map(p => ({ id: p.id, repository: p.repositoryIdentity?.canonicalKey, provisionFailedAt: provisionFailedAt.get(p.id) ?? null })),
       providers: config.providers.map(p => ({
         instanceId: p.instanceId,
         driver: p.driver,

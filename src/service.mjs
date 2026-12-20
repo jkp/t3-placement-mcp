@@ -84,6 +84,7 @@ const configSchema = z.object({
     t3FallbackPenalty: z.number().positive().max(1).optional(),
     localPreferenceFactor: z.number().min(1).max(10).optional(),
     retryAfterSeconds: z.number().int().positive().optional(),
+    provisionFailureCooldownMs: z.number().int().nonnegative().optional().describe('How long a host is skipped for worktrees of a repository after T3 failed to provision one there'),
   }).optional(),
   hosts: z.array(z.object({
     environmentId: z.string().min(1),
