@@ -35,7 +35,6 @@ test('integration: reservation store persists with 0600 permissions, confirms, a
   assert.equal(pending.get('tkol').cpus, 0.5);
   assert.equal(pending.get('tkol').memMb, 512);
 
-  // Confirm r1 with threadId and verify active_threads auto-releases it cleanly.
   const confirmed = await store.confirm({ reservationId: r1.id, threadId: 'thread:b2', now: 12_000 });
   assert.equal(confirmed.confirmed, true);
 
@@ -46,7 +45,6 @@ test('integration: reservation store persists with 0600 permissions, confirms, a
   assert.equal(pending.has('orchestra'), false);
   assert.equal(pending.get('tkol').count, 1);
 
-  // Explicit release clears r2 immediately.
   const released = await store.release({ reservationId: r2.id, now: 14_000 });
   assert.equal(released.released, true);
   pending = await store.pendingDemandByHost({ now: 14_000 });

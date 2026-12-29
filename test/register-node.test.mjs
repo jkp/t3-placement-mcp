@@ -26,13 +26,15 @@ test('rerunning changes nothing and keeps settings and hosts the fleet does not 
   assert.throws(() => mergeConfig(existing, w2, [mac, w1, w2], '/home/w', weights), /does not match/);
 });
 
-test('sessions are renewed once fewer than 7 days remain, or when their expiry is unreadable', () => {
+test('sessions are renewed once fewer than 7 days remain, or when their expiry is unreadable, also from the source readers run', () => {
   const day = 24 * 3600_000, now = Date.parse('2027-01-01T00:00:00Z');
   const at = ms => ({ scopes: ['orchestration:read'], token: 't', expiresAt: new Date(now + ms).toISOString() });
-  assert.equal(sessionState(at(30 * day), now), 'valid');
-  assert.equal(sessionState(at(7 * day + 60_000), now), 'valid');
-  assert.equal(sessionState(at(7 * day - 60_000), now), 'expiring');
-  assert.equal(sessionState(at(-day), now), 'expiring');
-  assert.equal(sessionState({ ...at(30 * day), expiresAt: undefined }, now), 'expiring');
-  assert.equal(sessionState({ ...at(30 * day), scopes: ['orchestration:write'] }, now), 'invalid');
+  for (const state of [sessionState, new Function(`return ${sessionState}`)()]) {
+    assert.equal(state(at(30 * day), now), 'valid');
+    assert.equal(state(at(7 * day + 60_000), now), 'valid');
+    assert.equal(state(at(7 * day - 60_000), now), 'expiring');
+    assert.equal(state(at(-day), now), 'expiring');
+    assert.equal(state({ ...at(30 * day), expiresAt: undefined }, now), 'expiring');
+    assert.equal(state({ ...at(30 * day), scopes: ['orchestration:write'] }, now), 'invalid');
+  }
 });

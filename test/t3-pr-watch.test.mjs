@@ -46,7 +46,6 @@ test('hasPendingChecks covers check runs and commit statuses', () => {
   assert.equal(hasPendingChecks([done, ok]), false);
   assert.equal(hasPendingChecks([done, { __typename: 'CheckRun', status: 'IN_PROGRESS' }]), true);
   assert.equal(hasPendingChecks([ok, { __typename: 'StatusContext', state: 'PENDING' }]), true);
-  // A failure outranks checks still running, as in T3's own checks state.
   const running = { __typename: 'CheckRun', status: 'IN_PROGRESS' };
   assert.equal(hasPendingChecks([running, { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'FAILURE' }]), false);
   assert.equal(hasPendingChecks([running, { __typename: 'StatusContext', state: 'ERROR' }]), false);

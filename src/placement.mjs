@@ -178,14 +178,14 @@ function evaluateT3FallbackCandidate(host, weight, pending, now, cfg = DEFAULT_S
 
 const scopeToken = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '_');
 
-// Whether T3's usageLimits windows bar `model` on this provider right now. Mirrors T3's
-// exhaustedUsageWindow: T3 parks delegated launches against such a provider until the window resets.
+// Constraint: mirrors T3's exhaustedUsageWindow, which parks delegated launches against a provider
+// until the window resets.
 function windowAppliesToModel(w, driver, model) {
   if (w.modelIds && !w.modelIds.includes(model)) return false;
   if (w.providerIds && !w.providerIds.includes(model.split('/')[0])) return false;
-  // Claude scopes weekly windows to a model family by id (seven_day_fable bars only models naming "fable").
+  // Constraint: Claude scopes weekly windows to a model family by id (seven_day_fable bars only models naming "fable").
   if (driver === 'claudeAgent' && w.id.startsWith('seven_day_')) return scopeToken(model).includes(w.id.slice('seven_day_'.length));
-  // Antigravity splits its windows between the gemini and third-party families.
+  // Constraint: Antigravity splits its windows between the gemini and third-party families.
   if (driver === 'antigravity') {
     const family = /^(gemini|3p)-/.exec(w.id)?.[1];
     const modelFamily = /^(gemini|claude|gpt)-/.exec(model)?.[1];
@@ -196,7 +196,7 @@ function windowAppliesToModel(w, driver, model) {
 
 export function quotaExhaustedUntil(provider, model, now) {
   const windows = provider.usageLimits?.windows ?? [];
-  // Claude's monthly spend cap is not a hard stop while its session or weekly windows are reported.
+  // Constraint: Claude's monthly spend cap is not a hard stop while its session or weekly windows are reported.
   const hasClaudeRate = provider.driver === 'claudeAgent' && windows.some(w => w.id === 'five_hour' || w.id === 'seven_day');
   const blocking = windows.filter(w => {
     if (hasClaudeRate && w.id === 'monthly_spend') return false;
@@ -205,8 +205,6 @@ export function quotaExhaustedUntil(provider, model, now) {
     return !Number.isFinite(reset) || reset > now;
   });
   if (blocking.length === 0) return null;
-  // Every blocking window must reset before the model is usable again. A window with no readable
-  // reset time bars it until the next probe says otherwise.
   const resets = blocking.map(w => Date.parse(w.resetsAt ?? '')).filter(Number.isFinite);
   return resets.length ? new Date(Math.max(...resets)).toISOString() : 'next probe';
 }
@@ -231,7 +229,6 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     const weight = preferences.loadBalancingWeights[host.environmentId] ?? 50;
     const projects = host.projects?.filter(p => p.repository === input.repository) ?? [];
     const project = projects.length === 1 ? projects[0] : null;
-    // A new worktree can start from a fresh clone (unless the caller opts out); shared and local work need the existing checkout.
     const cold = input.allowClone !== false && projects.length === 0 && input.isolation === 'worktree' && hostAffinity !== 'local';
     const provider = host.providers?.find(p => p.instanceId === input.providerInstanceId);
     const enabled = (project && host.projectOverrides?.[project.id]?.providerInstances?.[input.providerInstanceId]?.enabled) ?? provider?.enabled;
@@ -250,7 +247,6 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     if (quotaUntil) reason = `quota exhausted until ${quotaUntil}`;
     const cooled = reason ? null : activeCooldown(options.cooldowns, { providerInstanceId: input.providerInstanceId, model: input.model, environmentId: host.environmentId });
     if (cooled) reason = `launch cooldown until ${new Date(cooled.expiresAt).toISOString()}: ${cooled.reason}`;
-    // A host whose checkout of this repository just failed to provision a worktree would fail the next one too.
     const failedAt = project?.provisionFailedAt;
     if (!reason && input.isolation === 'worktree' && failedAt && now - failedAt < cfg.provisionFailureCooldownMs) {
       reason = `worktree provisioning failed at ${new Date(failedAt).toISOString()}; retry after ${new Date(failedAt + cfg.provisionFailureCooldownMs).toISOString()}`;
@@ -302,7 +298,6 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
 
   let selectedId = null;
   if (useProjectedScorer) {
-    // Prefer healthy nicely-backed hosts over degraded t3_fallback hosts whenever any nicely host is eligible.
     const eligibleHealthy = candidates.filter(c => c.eligible && !c.degraded);
     const pool = eligibleHealthy.length > 0 ? eligibleHealthy : candidates.filter(c => c.eligible);
     const localFactor = cfg.localPreferenceFactor ?? 1;
@@ -345,7 +340,6 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
     ...(c.nicely ? { nicely: c.nicely } : {}),
   }));
 
-  // Counts hosts with the repository registered; a cold host is not one until it is cloned.
   const registeredRepoHostCount = candidates.filter(c => Boolean(c.project)).length;
   const singleHostRepo = registeredRepoHostCount === 1;
 
@@ -384,14 +378,11 @@ export function choosePlacement(input, preferences, hosts, localId, now = Date.n
   };
 }
 
-// Builds the arguments for t3_project_clone and t3_project_create, which a cold host needs before delegate_task.
 function cloneInstructions(repository, cloneRoot) {
   const title = repository.split('/').pop();
   return { repository, remoteUrl: `https://${repository}.git`, destinationPath: `${cloneRoot.replace(/\/+$/, '')}/${title}`, title };
 }
 
-// Walks the rungs in order and returns the first one with an eligible host that has capacity,
-// recording why each earlier rung was passed over.
 export function choosePlacementLadder(input, rungs, skipped, ...rest) {
   const passedOver = [...skipped];
   let last = null;

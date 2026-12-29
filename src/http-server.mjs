@@ -16,7 +16,7 @@ import { createPlacementServer } from './mcp-server.mjs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
-// /proc/net/tcp{,6} address form: IPv4 bytes reversed; ::1 as four little-endian words.
+// Constraint: Linux's /proc/net/tcp{,6} writes IPv4 bytes reversed and ::1 as four little-endian words.
 const procAddress = address => address === '::1'
   ? '00000000000000000000000001000000'
   : /^\d+\.\d+\.\d+\.\d+$/.test(address)
@@ -24,7 +24,6 @@ const procAddress = address => address === '::1'
     : null;
 const procEndpoint = (address, port) => `${procAddress(address)}:${port.toString(16).toUpperCase().padStart(4, '0')}`;
 
-// The uid owning the client end of a loopback connection, from Linux's socket table.
 export function loopbackPeerUid(procText, { clientAddress, clientPort, serverAddress, serverPort }) {
   const want = `${procEndpoint(clientAddress, clientPort)} ${procEndpoint(serverAddress, serverPort)}`;
   for (const line of procText.split('\n')) {
@@ -114,7 +113,7 @@ export async function startHttpServer({
     .map(s => s.trim())
     .filter(Boolean),
   maxRequestBodySize = DEFAULT_MAX_REQUEST_BODY_SIZE,
-  // shortcut: macOS has no socket table to read, so any local user is trusted; check there too before running on a shared Mac.
+  // Constraint: macOS has no socket table to read, so there any local user is trusted; check there too before running on a shared Mac.
   peerUid = process.platform === 'linux' ? linuxPeerUid : null,
 } = {}) {
   const normalizedHost = host === '[::1]' ? '::1' : host;
@@ -209,8 +208,8 @@ export async function startHttpServer({
     }
   });
 
-  // On a shared host other users reach loopback too: only this user's processes may use the server.
-  // Synchronous, so the socket closes before the HTTP parser reads a byte.
+  // Constraint: other users on a shared host reach loopback too. Node runs this synchronously on
+  // connection, so the socket closes before its HTTP parser reads a byte.
   if (peerUid) {
     server.on('connection', socket => {
       let uid;

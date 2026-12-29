@@ -1,11 +1,10 @@
 import * as z from 'zod/v4';
 
-// A rung is `provider:model[:effort]` (review-workflow's syntax; provider is a T3 provider instance id).
+// Constraint: a rung uses review-workflow's `provider:model[:effort]` syntax, with a T3 provider instance id.
 const RUNG = /^([^:\s]+):([^:\s]+)(?::([^:\s]+))?$/;
 
 export const rungSchema = z.string().regex(RUNG, 'expected provider:model[:effort]');
 
-// Used for any role the config's `ladders` does not define; a configured role replaces its default wholesale.
 export const DEFAULT_LADDERS = {
   builder: ['codex:gpt-6.3-astra:high', 'claudeAgent:claude-opus-5-5:high', 'antigravity:gemini-4-neon:high'],
   reviewer: ['claudeAgent:claude-opus-5-5:high', 'codex:gpt-6.3-astra:xhigh', 'antigravity:gemini-4-neon:high'],
@@ -17,7 +16,6 @@ export function parseRung(text) {
   return { providerInstanceId: m[1], model: m[2], effort: m[3], text };
 }
 
-// "claudeAgent" and "claude" name the same family, so a caller can say either.
 export const familyOf = providerInstanceId => providerInstanceId.toLowerCase().replace(/agent$/, '');
 
 export function resolveRungs(input, ladders) {

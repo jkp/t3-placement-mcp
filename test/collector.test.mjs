@@ -12,6 +12,7 @@ test('integration: reads T3 APIs with a dedicated read-only session without retu
   assert.equal(host.resources.cpuCount, 8);
   assert.deepEqual(host.providers[0].models, ['opus', 'opus-alias']);
   assert.deepEqual(host.providers[0].usageLimits.windows.map(w => [w.id, w.usedPercent, w.resetsAt]), [['five_hour', 42, '2030-01-01T00:00:00.000Z']]);
+  assert.ok(!('label' in host.providers[0].usageLimits.windows[0]));
   assert.ok(!JSON.stringify(host).includes('synthetic-token'));
 });
 
@@ -24,7 +25,6 @@ test('integration: reports each project\'s newest worktree provisioning failure 
     failed('c', '2026-12-20T09:00:00.000Z', 'usageLimitExceeded'),
     failed('d', '2026-12-20T10:00:00.000Z', 'workspace_preparation_failed', 'other-project'),
     worktree('2026-12-20T07:00:00.000Z', '/wt/one'),
-    // A subagent created later in an older worktree is not a new worktree.
     worktree('2026-12-20T11:00:00.000Z', '/wt/old'),
     worktree('2026-12-20T06:00:00.000Z', '/wt/old'),
     worktree('2026-12-20T12:00:00.000Z', '/wt/other', 'other-project'),

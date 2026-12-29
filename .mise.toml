@@ -5,10 +5,15 @@ node = "25.8.0"
 [tasks.test]
 run = "npm test"
 
+[tasks.comment-ban]
+description = "Reject comments and docstrings across the tree"
+run = "uvx --python 3.13 --from git+https://github.com/supertest-ai/review-workflow.git@2f6c1be70390236cf224b4947eb304a1350f98dd review-workflow comment-ban --exclude 'vendor/**'"
+
 [tasks.verify]
-description = "Clean install dependencies and run the test suite"
+description = "Clean install dependencies, reject comments and run the test suite"
 run = [
   "npm ci",
+  { task = "comment-ban" },
   { task = "test" },
 ]
 

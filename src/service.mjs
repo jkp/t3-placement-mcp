@@ -117,7 +117,7 @@ const resourcesSchema = z.object({
 const eligibilityCache = new Map();
 const errorCache = new Map();
 const inFlightCollections = new Map();
-const reportProvisioning = createProvisioningReporter();
+const reportProvisioningInBackground = createProvisioningReporter();
 
 export function clearCaches() {
   eligibilityCache.clear();
@@ -188,13 +188,11 @@ async function fetchFreshT3Host(host, cacheKey, eligibilityTtlMs, errorCacheTtlM
           : await collectLocal({ sessionFile: host.sessionFile, baseDir: host.baseDir, timeoutMs });
       if (snapshot.environmentId !== host.environmentId) throw new Error('Host identity does not match configuration');
       resourcesSchema.parse(snapshot.resources);
-      // Not awaited: flagging a provisioning failure in coord must never delay or fail placement.
-      void reportProvisioning(snapshot);
+      void reportProvisioningInBackground(snapshot);
       const receivedAt = Date.now();
       const entry = { ...snapshot, label: host.label, receivedAt };
       errorCache.delete(cacheKey);
       if (eligibilityTtlMs > 0) {
-        // Cache ONLY slow-changing eligibility metadata (never stale resources).
         eligibilityCache.set(cacheKey, {
           cachedAt: receivedAt,
           eligibility: {
@@ -226,7 +224,6 @@ async function collectT3Host(host, { useEligibilityCache, eligibilityTtlMs, erro
   const cacheKey = `${host.environmentId}:${host.t3Origin ?? host.ssh ?? host.baseDir ?? ''}:${host.sessionFile}`;
   if (useEligibilityCache && eligibilityTtlMs > 0) {
     const cached = eligibilityCache.get(cacheKey);
-    // A cached miss is not trusted: the repository may have just been cloned and registered there.
     if (cached && now - cached.cachedAt < eligibilityTtlMs && cached.eligibility.projects?.some(p => p.repository === repository)) {
       return { ...cached.eligibility, resources: null, receivedAt: null, fromEligibilityCache: true };
     }
@@ -275,7 +272,6 @@ export async function choose(input, configPath) {
   const shouldReserve = Boolean(store) && (input.reserve ?? true);
   const errorCacheTtlMs = config.errorCacheTtlMs ?? 10_000;
 
-  // Phase 1: collect T3 eligibility/resources for all hosts in parallel.
   const t3Entries = await Promise.all(config.hosts.map(async host => {
     const hasNicely = Boolean(host.nicelyStatusUrl);
     if ((preferences.loadBalancingWeights[host.environmentId] ?? 50) === 0) {
@@ -309,7 +305,6 @@ export async function choose(input, configPath) {
     }
   }));
 
-  // Phase 2: fetch live nicely telemetry after T3 eligibility so a slow/offline peer never ages out a healthy peer's reading.
   const collected = await Promise.all(t3Entries.map(async ({ host, entry, eligibilityTtlMs, skipNicely }) => {
     if (skipNicely || !host.nicelyStatusUrl) return entry;
     try {
@@ -318,7 +313,6 @@ export async function choose(input, configPath) {
     } catch (error) {
       const nicelyError = sanitizeErrorMessage(error, 'Nicely status unavailable');
       let hostEntry = { ...entry, nicelyError };
-      // Refresh T3 resources if eligibility came from cache or aged while waiting on peers so fallback is fresh.
       if (hostEntry.fromEligibilityCache || !hostEntry.resources || (Date.now() - (hostEntry.receivedAt ?? 0) > 10_000)) {
         try {
           const fresh = await collectT3Host(host, {
@@ -343,7 +337,6 @@ export async function choose(input, configPath) {
 
   const evaluateAndMaybeReserve = async () => {
     const evalNow = Date.now();
-    // Cooldowns are advisory: a broken store must not take placement down.
     const cooldowns = await getCooldownStore(resolvedConfigPath, config).active(evalNow).catch(error => {
       console.error(`t3-placement: ignoring cooldowns, store unreadable: ${sanitizeErrorMessage(error)}`);
       return [];

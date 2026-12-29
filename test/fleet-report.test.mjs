@@ -24,7 +24,6 @@ test('flags a new provisioning failure once, retries after a coord error, and cl
   assert.deepEqual(calls, [flag, flag]);
   assert.equal(logs.length, 1);
 
-  // Once the failed thread drops out of the snapshot, nothing is re-sent. A worktree created after the failure still clears the flag, once.
   await report(snapshot({}));
   await report(snapshot({ provisionedAt: at('2026-12-20T09:00:00.000Z') }));
   await report(snapshot({ provisionedAt: at('2026-12-20T09:00:00.000Z') }));
