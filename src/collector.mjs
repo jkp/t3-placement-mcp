@@ -84,7 +84,7 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
       rpc(socket, '1', 'server.getHostResources', timeoutMs),
     ]);
     // Constraint: T3 sets lastErrorCode workspace_preparation_failed on a thread whose worktree it could
-    // not prepare, and subagents and forks share their worktree, so its first thread dates it.
+    // not prepare. Subagents and forks share a worktree, so the worktree's first thread dates it.
     const provisionFailed = new Map();
     const worktreeCreated = new Map();
     for (const t of shell.threads ?? []) {

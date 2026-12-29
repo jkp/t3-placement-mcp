@@ -113,7 +113,7 @@ export async function startHttpServer({
     .map(s => s.trim())
     .filter(Boolean),
   maxRequestBodySize = DEFAULT_MAX_REQUEST_BODY_SIZE,
-  // Constraint: macOS has no socket table to read, so there any local user is trusted; check there too before running on a shared Mac.
+  // Constraint: macOS has no socket table to read, so there any local user is trusted; add a check before running on a shared Mac.
   peerUid = process.platform === 'linux' ? linuxPeerUid : null,
 } = {}) {
   const normalizedHost = host === '[::1]' ? '::1' : host;

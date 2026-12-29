@@ -129,7 +129,7 @@ export function selectThreadsToRename(threads) {
   return targets;
 }
 
-// Constraint: coord's bead id for a normalized `kind:key` is `coord-ini-` and the FNV-1a 64 of its UTF-8 bytes, as hex.
+// Constraint: coord's id for a normalized `kind:key` is `coord-ini-` and the FNV-1a 64 of its UTF-8 bytes, as hex.
 export function coordKeyId(kindKey) {
   let h = 0xcbf29ce484222325n;
   for (const b of new TextEncoder().encode(kindKey)) h = BigInt.asUintN(64, (h ^ BigInt(b)) * 0x100000001b3n);
@@ -173,7 +173,8 @@ export function defaultCoordBin() {
 }
 
 // Constraint: during a registry outage coord status may answer from its read cache, even an expired
-// entry, so a key closed or reassigned on another host can still vouch for a rename.
+// entry, so a key closed or reassigned on another host can still vouch for a rename. That is acceptable
+// for a title; read without the cache once coord offers that.
 export function coordOwnedKeys(threadId, { coordBin = 'coord', timeoutMs = 10_000 } = {}) {
   const env = { ...process.env, T3CODE_THREAD_ID: threadId };
   return new Promise((resolve, reject) => {
@@ -464,15 +465,15 @@ export function startSnoozeKeeper({
       const pendingRpcs = new Map();
       const inFlightThreads = new Set();
       const sawSnoozeEchoDuringFlight = new Set();
-      const awaitingSnoozeEcho = new Map();
-      const deferredCandidate = new Map();
+      const snoozeEchoTimerByThread = new Map();
+      const latestDeferredThreadById = new Map();
       const activeDispatches = new Set();
 
       const clearEchoTimer = threadId => {
-        const t = awaitingSnoozeEcho.get(threadId);
+        const t = snoozeEchoTimerByThread.get(threadId);
         if (t) {
           clearTimeout(t);
-          awaitingSnoozeEcho.delete(threadId);
+          snoozeEchoTimerByThread.delete(threadId);
         }
       };
 
@@ -618,7 +619,8 @@ export function startSnoozeKeeper({
                 next = provenanceRetryMs;
                 return;
               }
-              // Constraint: T3's metadata.update has no compare-and-set, so state can change after this read.
+              // Constraint: T3's metadata.update has no compare-and-set, so state can change after this read;
+              // use it once T3 offers one.
               await sendRpc('orchestration.dispatchCommand', renameCommand(target));
             } catch (err) {
               failed(err?.message ?? String(err));
@@ -694,14 +696,14 @@ export function startSnoozeKeeper({
             if (backoff.untilMs > nowMs) continue;
             threadBackoff.delete(threadId);
           }
-          if (inFlightThreads.has(threadId) || awaitingSnoozeEcho.has(threadId)) {
-            deferredCandidate.set(threadId, byId.get(threadId));
+          if (inFlightThreads.has(threadId) || snoozeEchoTimerByThread.has(threadId)) {
+            latestDeferredThreadById.set(threadId, byId.get(threadId));
             continue;
           }
 
           inFlightThreads.add(threadId);
           sawSnoozeEchoDuringFlight.delete(threadId);
-          deferredCandidate.delete(threadId);
+          latestDeferredThreadById.delete(threadId);
 
           const work = (async () => {
             try {
@@ -719,23 +721,23 @@ export function startSnoozeKeeper({
               inFlightThreads.delete(threadId);
 
               if (echoAlreadySeen) {
-                const pending = deferredCandidate.get(threadId);
-                deferredCandidate.delete(threadId);
+                const pending = latestDeferredThreadById.get(threadId);
+                latestDeferredThreadById.delete(threadId);
                 if (pending) evaluateThreads([pending]);
               } else if (!stopped && socket.readyState === WebSocket.OPEN) {
                 const timer = setTimeout(() => {
-                  awaitingSnoozeEcho.delete(threadId);
-                  const pending = deferredCandidate.get(threadId);
-                  deferredCandidate.delete(threadId);
+                  snoozeEchoTimerByThread.delete(threadId);
+                  const pending = latestDeferredThreadById.get(threadId);
+                  latestDeferredThreadById.delete(threadId);
                   if (pending) evaluateThreads([pending]);
                 }, safeEchoWindowMs);
                 timer.unref?.();
-                awaitingSnoozeEcho.set(threadId, timer);
+                snoozeEchoTimerByThread.set(threadId, timer);
               }
             } catch (err) {
               inFlightThreads.delete(threadId);
               sawSnoozeEchoDuringFlight.delete(threadId);
-              deferredCandidate.delete(threadId);
+              latestDeferredThreadById.delete(threadId);
               if (stopped) return;
               const msg = err?.message ?? String(err);
               const isTransportDrop =
@@ -801,7 +803,7 @@ export function startSnoozeKeeper({
           if (!thread || typeof thread.id !== 'string') return;
           if (item.location !== 'active') {
             clearEchoTimer(thread.id);
-            deferredCandidate.delete(thread.id);
+            latestDeferredThreadById.delete(thread.id);
             threadBackoff.delete(thread.id);
             threadBackoff.delete(`rename:${thread.id}`);
             forgetRename(thread.id);
@@ -810,7 +812,7 @@ export function startSnoozeKeeper({
           evaluateRenames([thread]);
           if (thread.snoozedUntil != null) {
             clearEchoTimer(thread.id);
-            deferredCandidate.delete(thread.id);
+            latestDeferredThreadById.delete(thread.id);
             if (inFlightThreads.has(thread.id)) {
               sawSnoozeEchoDuringFlight.add(thread.id);
             }
@@ -821,7 +823,7 @@ export function startSnoozeKeeper({
         }
         if (item.kind === 'thread.removed' && typeof item.threadId === 'string') {
           clearEchoTimer(item.threadId);
-          deferredCandidate.delete(item.threadId);
+          latestDeferredThreadById.delete(item.threadId);
           threadBackoff.delete(item.threadId);
           threadBackoff.delete(`rename:${item.threadId}`);
           forgetRename(item.threadId);
@@ -921,8 +923,8 @@ export function startSnoozeKeeper({
           socket.removeEventListener('message', onMessage);
           socket.removeEventListener('error', onError);
           socket.removeEventListener('close', onClose);
-          for (const t of awaitingSnoozeEcho.values()) clearTimeout(t);
-          awaitingSnoozeEcho.clear();
+          for (const t of snoozeEchoTimerByThread.values()) clearTimeout(t);
+          snoozeEchoTimerByThread.clear();
           closed = true;
           drainCurrentRenames = null;
           for (const entry of renames.values()) clearTimeout(entry.timer);
@@ -930,7 +932,7 @@ export function startSnoozeKeeper({
           queuedRenames.clear();
           renamedFrom.clear();
           exhaustedFrom.clear();
-          deferredCandidate.clear();
+          latestDeferredThreadById.clear();
           failAllPending(reason);
           finish(reason);
         };

@@ -26,7 +26,7 @@ test('rerunning changes nothing and keeps settings and hosts the fleet does not 
   assert.throws(() => mergeConfig(existing, w2, [mac, w1, w2], '/home/w', weights), /does not match/);
 });
 
-test('sessions are renewed once fewer than 7 days remain, or when their expiry is unreadable, also from the source readers run', () => {
+test('sessions are renewed once fewer than 7 days remain, or when their expiry is unreadable, and the standalone source a reader runs agrees', () => {
   const day = 24 * 3600_000, now = Date.parse('2027-01-01T00:00:00Z');
   const at = ms => ({ scopes: ['orchestration:read'], token: 't', expiresAt: new Date(now + ms).toISOString() });
   for (const state of [sessionState, new Function(`return ${sessionState}`)()]) {
