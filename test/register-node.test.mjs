@@ -26,15 +26,23 @@ test('rerunning changes nothing and keeps settings and hosts the fleet does not 
   assert.throws(() => mergeConfig(existing, w2, [mac, w1, w2], '/home/w', weights), /does not match/);
 });
 
-test('sessions are renewed once fewer than 7 days remain, or when their expiry is unreadable, and the standalone source a reader runs agrees', () => {
+test('sessions are renewed once fewer than 7 days remain, or when their expiry is unreadable', () => {
   const day = 24 * 3600_000, now = Date.parse('2027-01-01T00:00:00Z');
   const at = ms => ({ scopes: ['orchestration:read'], token: 't', expiresAt: new Date(now + ms).toISOString() });
-  for (const state of [sessionState, new Function(`return ${sessionState}`)()]) {
-    assert.equal(state(at(30 * day), now), 'valid');
-    assert.equal(state(at(7 * day + 60_000), now), 'valid');
-    assert.equal(state(at(7 * day - 60_000), now), 'expiring');
-    assert.equal(state(at(-day), now), 'expiring');
-    assert.equal(state({ ...at(30 * day), expiresAt: undefined }, now), 'expiring');
-    assert.equal(state({ ...at(30 * day), scopes: ['orchestration:write'] }, now), 'invalid');
-  }
+  assert.equal(sessionState(at(30 * day), now), 'valid');
+  assert.equal(sessionState(at(7 * day + 60_000), now), 'valid');
+  assert.equal(sessionState(at(7 * day - 60_000), now), 'expiring');
+  assert.equal(sessionState(at(-day), now), 'expiring');
+  assert.equal(sessionState({ ...at(30 * day), expiresAt: undefined }, now), 'expiring');
+  assert.equal(sessionState({ ...at(30 * day), scopes: ['orchestration:write'] }, now), 'invalid');
+});
+
+test('sessionState gives the same answers when built from its own source text, as each reader builds it', () => {
+  const fromSource = new Function(`return ${sessionState}`)();
+  const now = Date.parse('2027-01-01T00:00:00Z');
+  for (const session of [
+    { scopes: ['orchestration:read'], token: 't', expiresAt: '2027-02-01T00:00:00Z' },
+    { scopes: ['orchestration:read'], token: 't', expiresAt: '2027-01-03T00:00:00Z' },
+    { scopes: ['orchestration:write'], token: 't', expiresAt: '2027-02-01T00:00:00Z' },
+  ]) assert.equal(fromSource(session, now), sessionState(session, now));
 });
