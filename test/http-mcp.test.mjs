@@ -180,3 +180,43 @@ test('http-server drops connections from another local user before reading a req
   owner = process.getuid();
   assert.equal((await fetch(running.healthUrl)).status, 200);
 });
+
+test('http-server frees a listening stream when its client disconnects', async t => {
+  const httpServer = await startHttpServer({ host: '127.0.0.1', port: 0, configPath: '/nonexistent', peerUid: null });
+  t.after(() => httpServer.close());
+  const protocolVersion = '2026-07-28';
+  const body = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'subscriptions/listen',
+    params: {
+      notifications: { toolsListChanged: true },
+      _meta: {
+        'io.modelcontextprotocol/protocolVersion': protocolVersion,
+        'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
+        'io.modelcontextprotocol/clientCapabilities': {},
+      },
+    },
+  });
+  const listenThenDisconnect = () => new Promise((resolve, reject) => {
+    const req = httpRequest(httpServer.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': protocolVersion,
+        'mcp-method': 'subscriptions/listen',
+      },
+    }, res => res.once('data', chunk => {
+      req.destroy();
+      resolve(String(chunk));
+    }));
+    req.once('error', reject);
+    req.end(body);
+  });
+
+  const moreThanTheServerHoldsAtOnce = 1100;
+  for (let client = 1; client <= moreThanTheServerHoldsAtOnce; client++) {
+    assert.match(await listenThenDisconnect(), /subscriptions\/acknowledged/, `client ${client} was refused`);
+  }
+});

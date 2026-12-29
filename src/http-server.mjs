@@ -80,11 +80,14 @@ async function writeWebResponse(res, webRes) {
     return;
   }
   const reader = webRes.body.getReader();
+  const cancelStream = () => { reader.cancel().catch(() => {}); };
+  res.once('close', cancelStream);
+  if (res.destroyed) cancelStream();
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!res.write(value)) {
+      if (!res.write(value) && !res.destroyed) {
         await new Promise(resolve => {
           const done = () => {
             res.off('drain', done);
@@ -96,7 +99,6 @@ async function writeWebResponse(res, webRes) {
           res.once('close', done);
           res.once('error', done);
         });
-        if (res.destroyed) break;
       }
     }
   } finally {
