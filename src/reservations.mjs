@@ -47,7 +47,8 @@ async function acquireFileLock(lockPath, { staleMs = DEFAULT_LOCK_STALE_MS, wait
       };
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
-      // Check for stale lock from a crashed process (rename atomically before unlink to avoid deleting a concurrent winner's lock).
+      // Constraint: rename is atomic, so only one waiter takes a stale lock; unlinking it directly could
+      // delete a lock another waiter has just created.
       try {
         const info = await stat(lockPath);
         if (Date.now() - info.mtimeMs > staleMs) {

@@ -69,14 +69,12 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
   });
   t.after(() => httpServer.close());
 
-  // /healthz check
   const health = await fetch(httpServer.healthUrl);
   assert.equal(health.status, 200);
   const healthJson = await health.json();
   assert.equal(healthJson.ok, true);
   assert.equal(healthJson.service, 't3-placement');
 
-  // Disallowed Host header must be rejected (403).
   const badHostStatus = await new Promise((resolve, reject) => {
     const req = httpRequest(
       { host: '127.0.0.1', port: httpServer.port, path: '/mcp', method: 'POST', headers: { host: 'evil.example:9449', 'content-type': 'application/json' } },
@@ -87,7 +85,6 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
   });
   assert.equal(badHostStatus, 403);
 
-  // Cross-origin browser request must be rejected (403).
   const badOrigin = await fetch(httpServer.url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
@@ -95,7 +92,6 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
   });
   assert.equal(badOrigin.status, 403);
 
-  // Real MCP client over StreamableHTTPClientTransport.
   const client = new Client({ name: 'http-placement-test', version: '1' });
   const transport = new StreamableHTTPClientTransport(new URL(httpServer.url));
   t.after(() => client.close());
@@ -109,7 +105,6 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
     'report_delegate_launch_failure',
   ]);
 
-  // Omitting senderEnvironmentId defaults to server localEnvironmentId ('tkol'), so hostAffinity='local' picks tkol even though orchestra scores higher.
   const fromDefault = (await client.callTool({
     name: 'choose_delegate_environment',
     arguments: {
@@ -125,7 +120,6 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
   assert.equal(fromDefault.target.environmentId, 'tkol');
   assert.equal(fromDefault.dispatchVia, 'delegate_task');
 
-  // Passing senderEnvironmentId='orchestra' without hostAffinity selects higher-scoring orchestra with a reservation.
   const fromOrch = (await client.callTool({
     name: 'choose_delegate_environment',
     arguments: {
@@ -141,7 +135,6 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
   assert.equal(fromOrch.dispatchVia, 'delegate_task');
   assert.ok(fromOrch.reservation?.reservationId);
 
-  // Confirm & release round-trip over HTTP.
   const conf = (await client.callTool({
     name: 'confirm_delegate_placement',
     arguments: { reservationId: fromOrch.reservation.reservationId, threadId: 'thread:http-1' },
@@ -157,7 +150,6 @@ test('end-to-end: Streamable HTTP MCP serves /healthz, validates Host/Origin, an
 
 test('loopbackPeerUid finds the uid owning the client end of a loopback connection, and nothing else', async () => {
   const { loopbackPeerUid } = await import('../src/http-server.mjs');
-  // Real /proc/net/tcp rows: client 127.0.0.1:51234 -> server 127.0.0.1:9449, the server's accepted end, and an unrelated socket on the same ports.
   const proc = [
     '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
     '   0: 0100007F:24E9 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 0000000000000000 100 0 0 10 0',

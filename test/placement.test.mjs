@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { choosePlacement, choosePlacementLadder, evaluateNicelyCandidate, DEFAULT_SCORING_CONFIG } from '../src/placement.mjs';
+import { choosePlacement, choosePlacementLadder, evaluateNicelyCandidate, quotaExhaustedUntil, DEFAULT_SCORING_CONFIG } from '../src/placement.mjs';
 import { resolveRungs } from '../src/ladders.mjs';
 
 const input = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
@@ -39,7 +39,6 @@ test('missing project, model, disabled project provider, stale readings and erro
   ]) {
     const res = choosePlacement(input, prefs, [host('remote', 0, extra)], 'local', 1000);
     assert.equal(res.status, 'unavailable', JSON.stringify(extra));
-    // Non-capacity exclusions (including stale readings) must not claim capacity-based retryAfterSeconds.
     assert.equal(res.retryAfterSeconds, undefined, JSON.stringify(extra));
   }
 });
@@ -62,6 +61,9 @@ test('a provider whose quota window is exhausted and not yet reset is skipped; r
     assert.equal(res.status === 'selected', selected, JSON.stringify({ windows, now }));
     if (!selected) assert.match(res.candidates[0].reason, /^quota exhausted until /);
   }
+  const later = new Date(8000).toISOString();
+  const twoWindows = { driver: 'claudeAgent', usageLimits: { windows: [{ id: 'primary', usedPercent: 100, resetsAt: later }, { id: 'secondary', usedPercent: 100, resetsAt: reset }] } };
+  assert.equal(quotaExhaustedUntil(twoWindows, 'opus', 1000), later);
 });
 
 test('a ladder returns the first rung with an eligible host, with its effort, and says why earlier rungs were passed over', () => {
@@ -83,6 +85,9 @@ test('a ladder returns the first rung with an eligible host, with its effort, an
   const second = run({ exclude: ['claudeAgent:m:low'], excludeFamilies: ['codex'] });
   assert.deepEqual([second.target.providerInstanceId, second.target.effort], ['antigravity', undefined]);
   assert.deepEqual(second.skipped.map(s => s.rung), ['codex:m:high', 'claudeAgent:m:medium']);
+
+  const claudeExcluded = run({ excludeFamilies: ['claude'] });
+  assert.equal(claudeExcluded.target.providerInstanceId, 'antigravity');
 
   const none = run({ exclude: ['claudeAgent:m', 'antigravity:m'] });
   assert.equal(none.status, 'unavailable');
@@ -136,9 +141,9 @@ test('nicely hard gates exclude mem_backstop, critical pressure (macOS and Linux
   for (const bad of [
     { mem_backstop: true },
     { mem_pressure: 'critical' },
-    { mem_pressure: 'psi 35%' }, // Linux critical memory PSI
-    { psi_cpu_pct: 60 }, // Critical CPU PSI
-    { cpus_nominal: 24, cpus_pool: 12, cpus_used: 0, cores_busy: 23.8 }, // Pegged by ungoverned outside processes
+    { mem_pressure: 'psi 35%' },
+    { psi_cpu_pct: 60 },
+    { cpus_nominal: 24, cpus_pool: 12, cpus_used: 0, cores_busy: 23.8 },
     { queue_oldest_age_s: 200 },
   ]) {
     const orchestra = host('orchestra', 0.5, { nicelyConfigured: true, nicely: nicely(bad) });
@@ -205,7 +210,6 @@ test('hostAffinity local evaluates relative to senderEnvironmentId and defaults 
   const orchestra = host('orchestra', 0.5, { nicelyConfigured: true, nicely: nicely({ mem_backstop: true }) });
   const tkol = host('tkol', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 2, mem_budget_mb: 27648, mem_avail_mb: 9600, mem_pressure: 'normal' }) });
 
-  // Server runs on tkol (localId='tkol'), but caller is a coordinator on orchestra (senderEnvironmentId='orchestra').
   const localOnly = choosePlacement(
     { ...input, hostAffinity: 'local', senderEnvironmentId: 'orchestra' },
     eqPrefs,
@@ -216,7 +220,6 @@ test('hostAffinity local evaluates relative to senderEnvironmentId and defaults 
   assert.equal(localOnly.status, 'unavailable');
   assert.ok(localOnly.retryAfterSeconds > 0);
 
-  // Without hostAffinity='local', calling from orchestra lands on healthy remote tkol via native delegate_task.
   const remote = choosePlacement(
     { ...input, isolation: 'worktree', senderEnvironmentId: 'orchestra' },
     eqPrefs,
@@ -228,7 +231,6 @@ test('hostAffinity local evaluates relative to senderEnvironmentId and defaults 
   assert.equal(remote.target.environmentId, 'tkol');
   assert.equal(remote.dispatchVia, 'delegate_task');
 
-  // Omitting senderEnvironmentId defaults to localId ('tkol'), so hostAffinity='local' picks tkol over higher-scoring orchestra.
   const orchestraHealthy = host('orchestra', 0.05, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 24, cpus_pool: 21, cores_busy: 1, mem_budget_mb: 23873, mem_avail_mb: 20000 }) });
   const defaultLocal = choosePlacement(
     { ...input, isolation: 'worktree', hostAffinity: 'local' },
@@ -272,7 +274,6 @@ test('burst replay splits builds across both hosts without overcommitting capaci
     pending.set(envId, { cpus: cur.cpus + 2.5, memMb: cur.memMb + 3072, count: cur.count + 1 });
   }
 
-  // Behavioral invariants: both hosts share load, neither exceeds its available memory, and overflow defers.
   assert.ok(picks.includes('orchestra'));
   assert.ok(picks.includes('tkol'));
   assert.ok((pending.get('orchestra')?.memMb ?? 0) <= orchAvailMem);
@@ -283,7 +284,6 @@ test('burst replay splits builds across both hosts without overcommitting capaci
 
 test('localPreferenceFactor keeps work on the calling host on ties and close calls, but still spills when remote has clearly more headroom', () => {
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { tkol: 50, orchestra: 50 } };
-  // Close call: orchestra raw score is ~15% higher than tkol (within default 1.25x local margin).
   const tkolClose = host('tkol', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 10, cores_busy: 0, mem_budget_mb: 20000, mem_avail_mb: 16000, mem_pressure: 'normal' }) });
   const orchClose = host('orchestra', 0.2, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 11.5, cores_busy: 0, mem_budget_mb: 20000, mem_avail_mb: 16000, mem_pressure: 'psi 0.00%' }) });
 
@@ -300,7 +300,6 @@ test('localPreferenceFactor keeps work on the calling host on ties and close cal
   const tkolDiag = stayLocal.candidates.find(c => c.environmentId === 'tkol');
   assert.ok(tkolDiag.effectiveScore > tkolDiag.score);
 
-  // Clear gap: orchestra has >3x tkol's headroom -> spills to orchestra even with 1.25x local margin.
   const orchWide = host('orchestra', 0.05, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 24, cpus_pool: 24, cores_busy: 0, mem_budget_mb: 24000, mem_avail_mb: 24000, mem_pressure: 'psi 0.00%' }) });
   const spillRemote = choosePlacement(
     { ...input, isolation: 'worktree', senderEnvironmentId: 'tkol' },
@@ -316,7 +315,6 @@ test('localPreferenceFactor keeps work on the calling host on ties and close cal
 });
 
 test('singleHostRepo is true when only one configured host has the repository registered', () => {
-  // Shared work cannot use the repo-less host, so tkol is the only candidate.
   const eqPrefs = { loadBalancingEnabled: true, loadBalancingWeights: { tkol: 50, orchestra: 50 } };
   const tkolFull = host('tkol', 0.9, { nicelyConfigured: true, nicely: nicely({ cpus_nominal: 14, cpus_pool: 7, cpus_used: 7, cores_busy: 14, mem_budget_mb: 27648, mem_avail_mb: 9000, mem_pressure: 'normal' }) });
   const orchNoRepo = host('orchestra', 0.1, { projects: [], nicelyConfigured: true, nicely: nicely() });
@@ -353,7 +351,6 @@ test('by default a worktree may go to a host without the repository (cold), comp
     const warm = (cpus, busy) => host('warm', busy / cpus, load(cpus, busy));
     const cold = (cpus, busy, extra = {}) => host('cold', busy / cpus, { ...load(cpus, busy), projects: [], ...extra });
 
-    // The idler warm host (10.8 vs 9 free CPUs) wins, reuses its project and needs no clone.
     const warmIdler = choosePlacement(wt, eqPrefs, [warm(12, 1.2), cold(10, 1)], 'elsewhere', 1000);
     assert.equal(warmIdler.target?.environmentId, 'warm', name);
     assert.equal(warmIdler.target.projectId, 'warm-project', name);
@@ -361,7 +358,6 @@ test('by default a worktree may go to a host without the repository (cold), comp
     assert.equal(warmIdler.clone, undefined, name);
     assert.deepEqual(warmIdler.candidates.map(c => [c.environmentId, c.needsClone]), [['warm', false], ['cold', true]], name);
 
-    // Swap the loads and the cold host wins, with nothing deducted for the clone. Its target has no project and carries the clone steps.
     const idle = choosePlacement(wt, eqPrefs, [warm(10, 1), cold(12, 1.2)], 'elsewhere', 1000);
     assert.equal(idle.target?.environmentId, 'cold', name);
     assert.equal(idle.target.projectId, null, name);
@@ -369,7 +365,6 @@ test('by default a worktree may go to a host without the repository (cold), comp
     assert.equal(idle.singleHostRepo, true, name);
     assert.deepEqual(idle.clone, { repository: input.repository, remoteUrl: 'https://github.com/example/app.git', destinationPath: '~/Development/app', title: 'app' }, name);
 
-    // A host-level cloneRoot places the clone there.
     const rooted = choosePlacement(wt, eqPrefs, [warm(10, 1), cold(12, 1.2, { cloneRoot: '/srv/src/' })], 'elsewhere', 1000);
     assert.equal(rooted.clone.destinationPath, '/srv/src/app', name);
   }
@@ -393,7 +388,6 @@ test('a cold host is ineligible with allowClone false, for shared or local work,
     assert.equal(res.status, 'unavailable', String(reason));
     assert.match(res.candidates[0].reason, reason);
   }
-  // A project-level override can only disable a registered project; with no project the host-level flag decides.
   const overridden = cold({ projectOverrides: { 'remote-project': { providerInstances: { claudeAgent: { enabled: false } } } } });
   assert.equal(choosePlacement(wt, prefs, [overridden], 'local', 1000).target?.projectId, null);
 });
@@ -405,7 +399,6 @@ test('a failed worktree provisioning skips that host for worktrees of the reposi
   const blocked = choosePlacement(wt, prefs, [host('local', .5), broken(1000 - hour + 1)], 'local', 1000);
   assert.equal(blocked.target?.environmentId, 'local');
   assert.match(blocked.candidates.find(c => c.environmentId === 'remote').reason, /^worktree provisioning failed at /);
-  // A shared checkout needs no fetch, and once the window passes the host is retried.
   for (const [i, failedAt] of [[input, 1000 - hour + 1], [wt, 1000 - hour]]) {
     assert.equal(choosePlacement(i, prefs, [host('local', .5), broken(failedAt)], 'local', 1000).target?.environmentId, 'remote');
   }

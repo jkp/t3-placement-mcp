@@ -83,9 +83,8 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
       request('/api/orchestration/shell?omitIdleSubagents=true&omitOlderSettled=true'),
       rpc(socket, '1', 'server.getHostResources', timeoutMs),
     ]);
-    // T3 sets lastErrorCode workspace_preparation_failed on a thread whose worktree it could not prepare
-    // (e.g. the checkout cannot git fetch origin); keep each project's newest such failure, and when it
-    // last provisioned a worktree (dated by the worktree's first thread: subagents and forks share it).
+    // Constraint: T3 sets lastErrorCode workspace_preparation_failed on a thread whose worktree it could
+    // not prepare. Subagents and forks share a worktree, so the worktree's first thread dates it.
     const provisionFailed = new Map();
     const worktreeCreated = new Map();
     for (const t of shell.threads ?? []) {
@@ -120,7 +119,6 @@ export async function collectLocal({ sessionFile, baseDir = join(homedir(), '.t3
         auth: p.auth?.status,
         availability: p.availability,
         models: p.models.flatMap(m => [m.slug, ...(m.aliases ?? [])]),
-        // Only the exhaustion facts leave the collector; labels and credit details stay behind.
         usageLimits: p.usageLimits && {
           windows: (p.usageLimits.windows ?? []).map(w => ({ id: w.id, usedPercent: w.usedPercent, resetsAt: w.resetsAt, modelIds: w.modelIds, providerIds: w.providerIds })),
         },

@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// t3-pr-watch --thread <threadId> --url <pr-url> [--until checks|merged]
-// Registers a T3 pull-request watch on a thread so T3 wakes it when the PR's checks pass (or it merges).
-// Mints a 5-minute orchestration:read+operate session per run and revokes it before exiting.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -17,8 +14,6 @@ import {
 
 const run = promisify(execFile);
 const WORK_MS = 9_000;
-// Caps both the wait for a mint still running at the deadline and the revoke after it.
-// Worst case: WORK_MS + REVOKE_MS + REVOKE_MS = 15s.
 const REVOKE_MS = 3_000;
 const PASSING_CONCLUSIONS = new Set(['SUCCESS', 'SKIPPED', 'NEUTRAL', 'STALE']);
 const UNTIL = new Set(['checks', 'merged']);
@@ -65,7 +60,7 @@ export function parsePullRequestUrl(raw) {
 }
 
 function checkStatus(check) {
-  // gh's statusCheckRollup mixes CheckRuns (status + conclusion) and commit StatusContexts (state).
+  // Constraint: gh's statusCheckRollup mixes CheckRuns (status + conclusion) and commit StatusContexts (state).
   if (check.__typename === 'StatusContext') {
     if (check.state === 'SUCCESS') return 'passed';
     return check.state === 'PENDING' || check.state === 'EXPECTED' ? 'pending' : 'failed';
@@ -74,17 +69,15 @@ function checkStatus(check) {
   return PASSING_CONCLUSIONS.has(check.conclusion) ? 'passed' : 'failed';
 }
 
-/** Mirrors T3's checksState: any failed check outranks a pending one. */
+// Constraint: mirrors T3's checksState, where any failed check outranks a pending one.
 export function hasPendingChecks(rollup) {
   const statuses = (rollup ?? []).map(checkStatus);
   return !statuses.includes('failed') && statuses.includes('pending');
 }
 
-/**
- * The command T3's own watch_pull_request MCP tool dispatches. It leaves out the tool's guard against
- * a concurrent unwatch of the same PR. checksPending tells T3 that checks were still running when the
- * watch began, so checks that finish before T3 first polls the PR still wake the thread.
- */
+// Constraint: the command T3's own watch_pull_request MCP tool dispatches, without its guard against a
+// concurrent unwatch. checksPending tells T3 that checks were running when the watch began, so checks
+// that finish before T3 first polls the PR still wake the thread.
 export function buildWatchCommand({ threadId, pr, until, checksPending }) {
   return {
     type: 'thread.pull-request.watch',
@@ -160,7 +153,6 @@ async function watch({ threadId, pr, until }, { baseDir, t3Bin, state }) {
   const request = createT3Request(origin, session.token, WORK_MS);
   const socket = await openRpcSocket(origin, request, WORK_MS);
   try {
-    // Past the deadline the caller has already reported failure, so never register a watch after it.
     if (state.timedOut) throw new Error('timed out before dispatch');
     state.dispatched = true;
     await rpc(
@@ -173,7 +165,7 @@ async function watch({ threadId, pr, until }, { baseDir, t3Bin, state }) {
   } finally {
     socket.close();
   }
-  // T3 can accept the command yet change nothing (e.g. the PR link is dismissed), so read the thread back.
+  // Constraint: T3 can accept the command yet change nothing (e.g. the PR link is dismissed).
   const readBack = await request(`/api/orchestration/threads/${encodeURIComponent(threadId)}/bounded`);
   const started = findWatch(readBack.projection?.thread, pr);
   if (!started) throw new Error(`T3 accepted the command but thread ${threadId} shows no watch on ${pr.url}`);
@@ -199,7 +191,7 @@ export async function main(argv, {
   } finally {
     clearTimeout(timer);
     if (state.minting) {
-      // A mint still in flight at the deadline may land later: wait briefly so it gets revoked too.
+      // Constraint: a `t3 auth session issue` still running at the deadline can still mint a session.
       const session = await Promise.race([
         state.minting.catch(() => null),
         new Promise(resolve => setTimeout(resolve, REVOKE_MS, null)),

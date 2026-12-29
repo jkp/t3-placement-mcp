@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-// Reconcile every placement instance in the fleet: each instance gets a dedicated
-// orchestration:read session for every host it reads, and a host entry for it.
-// Run on the cockpit after the public link script has linked a new worker:
-//   node scripts/register-node.mjs [--fleet <fleet.json>] [--dry-run]
-// Session tokens travel target stdout -> this process -> reader stdin; they are never
-// printed, logged or passed as command-line arguments.
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -35,7 +29,6 @@ const fleetSchema = z.object({
   }
 });
 
-// Workers never link to the cockpit, so only the cockpit reads (and may target) itself.
 export const readableBy = (reader, nodes) => nodes.filter(n => reader.cockpit || !n.cockpit);
 
 export const sessionName = (reader, target) => reader === target ? 'session.json' : `${target.label}-session.json`;
@@ -52,7 +45,6 @@ export function desiredHost(reader, target, stateDir) {
   return entry;
 }
 
-// Keeps the reader's other settings and any hosts the fleet does not name.
 export function mergeConfig(existing, reader, nodes, home, weights) {
   const stateDir = join(home, '.local/state/t3-placement-mcp');
   if (existing && existing.localEnvironmentId !== reader.environmentId) {
@@ -71,14 +63,16 @@ export function mergeConfig(existing, reader, nodes, home, weights) {
   return config;
 }
 
+const failureWithoutOutput = (node, command, args, error) =>
+  new Error(`${node.label}: ${command} ${args[0] ?? ''} failed (exit ${error.code ?? error.signal})`);
+
 function run(node, command, args, stdin) {
   const [file, argv] = node.ssh
     ? ['ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', node.ssh, [command, ...args].join(' ')]]
     : [command, args];
   return new Promise((resolve, reject) => {
     const child = execFile(file, argv, { timeout: 60_000, maxBuffer: 1024 * 1024 }, (error, stdout) => {
-      // Never put stdout in an error: it may hold a token.
-      if (error) reject(new Error(`${node.label}: ${command} ${args[0] ?? ''} failed (exit ${error.code ?? error.signal})`));
+      if (error) reject(failureWithoutOutput(node, command, args, error));
       else resolve(stdout);
     });
     child.stdin.on('error', () => {});
@@ -86,8 +80,6 @@ function run(node, command, args, stdin) {
   });
 }
 
-// sessionState is embedded in the reader program, which runs on the reader.
-// Renew under 7 days left; an unreadable expiry counts as expiring, never as fresh.
 export function sessionState(session, now) {
   const ok = session?.scopes?.length === 1 && session.scopes[0] === 'orchestration:read'
     && typeof session.token === 'string' && session.token;
@@ -129,7 +121,7 @@ if (input.mode === 'inspect') {
 }
 `;
 
-// Workers may have no global node; mise is on every node's PATH.
+// Constraint: workers may have no global node, but mise is on every node's PATH.
 const onReader = async (reader, input) => JSON.parse(await run(reader, 'mise', ['x', 'node@25', '--', 'node', '--input-type=module'], agent(input)));
 
 async function issue(target, reader) {
@@ -159,7 +151,6 @@ async function main() {
     try {
       await reconcile(reader, nodes, weights, values['dry-run']);
     } catch (error) {
-      // One unreachable reader must not stop the others; rerun once it is back.
       console.error(`${reader.label}: ${error.message}`);
       process.exitCode = 1;
     }

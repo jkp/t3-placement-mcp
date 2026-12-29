@@ -58,6 +58,7 @@ test('end-to-end: a configured role ladder falls past a rung no host can serve, 
   assert.equal((await report()).structuredContent.recorded, true);
   const cooled = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder' } });
   assert.equal(cooled.structuredContent.status, 'unavailable');
+  assert.deepEqual(cooled.structuredContent.skipped.map(s => s.rung), config.ladders.builder);
   assert.match(cooled.structuredContent.skipped[1].reason, /launch cooldown until .*: stuck in starting/);
   const both = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder', providerInstanceId: 'claudeAgent', model: 'opus' } });
   assert.equal(both.isError, true);
@@ -161,7 +162,6 @@ test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:fals
   await client.connect(transport);
 
   const reqArgs = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'worktree' };
-  // Fire 12 placements concurrently so both hosts fill up and overflow defers.
   const results = await Promise.all(Array.from({ length: 12 }, () => client.callTool({ name: 'choose_delegate_environment', arguments: reqArgs })));
   const structured = results.map(r => r.structuredContent);
   const selected = structured.filter(r => r.status === 'selected');
@@ -173,12 +173,10 @@ test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:fals
   assert.ok(deferred.length >= 1, 'overflow calls must defer once projected headroom is full');
   assert.ok(deferred.every(r => r.retryAfterSeconds > 0));
 
-  // Probe with reserve:false MUST still observe existing pending reservations (stays unavailable when full).
   const probeFull = (await client.callTool({ name: 'choose_delegate_environment', arguments: { ...reqArgs, reserve: false } })).structuredContent;
   assert.equal(probeFull.status, 'unavailable');
   assert.ok(probeFull.candidates.every(c => c.pendingCount > 0));
 
-  // Confirm one orchestra reservation with threadId, then mark it active in nicely WITHOUT releasing tkol first.
   const firstOrch = selected.find(r => r.target.environmentId === 'orchestra');
   const orchSelectedCount = selected.filter(r => r.target.environmentId === 'orchestra').length;
   const confirmed = (await client.callTool({
@@ -188,7 +186,6 @@ test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:fals
   assert.equal(confirmed.confirmed, true);
 
   orchState.active_threads = ['thread:wave1-b2'];
-  // Probe with reserve:false so we prove auto-release reduced orchestra's pendingCount by 1 and removed it from disk!
   const probeAfterAutoRelease = (await client.callTool({ name: 'choose_delegate_environment', arguments: { ...reqArgs, reserve: false } })).structuredContent;
   assert.equal(probeAfterAutoRelease.status, 'selected');
   assert.equal(probeAfterAutoRelease.target.environmentId, 'orchestra');
@@ -198,7 +195,6 @@ test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:fals
   const persistedAfterAuto = JSON.parse(await readFile(reservationsFile, 'utf8'));
   assert.equal(persistedAfterAuto.some(r => r.id === firstOrch.reservation.reservationId), false);
 
-  // Release one tkol reservation explicitly and test nicely-down fallback on orchestra.
   const firstTkol = selected.find(r => r.target.environmentId === 'tkol');
   const released = (await client.callTool({
     name: 'release_delegate_placement',
@@ -214,7 +210,6 @@ test('end-to-end: nicely-backed MCP splits parallel burst, respects reserve:fals
   assert.equal(fallbackOrch.loadSource, 't3_fallback');
   assert.match(fallbackOrch.nicelyError ?? '', /503/);
 
-  // Verify decisions.jsonl logged every placement decision cleanly without leaking tokens.
   const logLines = (await readFile(decisionsLogFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.ok(logLines.length >= 14);
   assert.ok(logLines.some(entry => entry.status === 'selected' && entry.reservationId));

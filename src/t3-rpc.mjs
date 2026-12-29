@@ -1,5 +1,3 @@
-// Loopback T3 orchestration client shared by snooze-keeper and t3-pr-watch:
-// bearer-authenticated HTTP, a WebSocket ticket, and Effect-RPC frames over /ws.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -31,8 +29,7 @@ export function formatExitCause(exit) {
   if (!exit || typeof exit !== 'object') return '';
   const raw = exit.cause ?? exit.error ?? exit.defect;
   if (!raw) return '';
-  // Effect causes arrive as [{_tag:'Fail', error:{_tag, message}}]; keep the tag so callers can still
-  // match error kinds (snooze-keeper's auth check) while the message stays readable.
+  // Constraint: T3's Effect causes arrive as [{_tag:'Fail', error:{_tag, message}}].
   const error = [raw].flat().find(c => typeof c?.error?.message === 'string')?.error;
   const text = error
     ? `${error._tag ? `${error._tag}: ` : ''}${error.message}`
@@ -111,13 +108,11 @@ export async function openWebSocket(wsUrl, timeoutMs) {
   }
 }
 
-/** The loopback origin of the T3 server whose data lives in `baseDir`. */
 export async function resolveT3Origin(baseDir) {
   const runtime = JSON.parse(await readFile(join(baseDir, 'userdata/server-runtime.json'), 'utf8'));
   return validateLoopbackOrigin(runtime.origin);
 }
 
-/** A JSON fetcher against `origin` that sends `token` as a protocol-2 orchestration bearer. */
 export function createT3Request(origin, token, timeoutMs) {
   const headers = {
     Authorization: 'Bearer ' + token,
@@ -139,7 +134,6 @@ export function createT3Request(origin, token, timeoutMs) {
   };
 }
 
-/** Opens the orchestration RPC WebSocket with a fresh single-use ticket. */
 export async function openRpcSocket(origin, request, timeoutMs) {
   const ticket = await request('/api/auth/websocket-ticket/rpc', 'POST');
   const wsUrl = new URL('/ws', origin);
