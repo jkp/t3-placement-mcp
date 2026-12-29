@@ -42,7 +42,7 @@ test('sessions are renewed once fewer than 7 days remain, or when their expiry i
   assert.equal(sessionState({ ...at(30 * day), scopes: ['orchestration:write'] }, now), 'invalid');
 });
 
-test('sessionState gives the same answers when built from its own source text, as each reader builds it', () => {
+test('sessionState gives the same answers when rebuilt from its source text, as each remote host rebuilds it', () => {
   const fromSource = new Function(`return ${sessionState}`)();
   const now = Date.parse('2027-01-01T00:00:00Z');
   for (const session of [

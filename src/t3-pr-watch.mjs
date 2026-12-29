@@ -175,7 +175,6 @@ async function watch({ threadId, pr, until }, { baseDir, t3Bin, state }) {
 export async function main(argv, {
   baseDir = process.env.T3CODE_HOME?.trim() || join(homedir(), '.t3'),
   t3Bin = process.env.T3_BIN?.trim() || 't3',
-  workMs = WORK_MS,
 } = {}) {
   const args = parseWatchArgs(argv);
   const state = { minting: null, timedOut: false, dispatched: false };
@@ -184,8 +183,8 @@ export async function main(argv, {
     timer = setTimeout(() => {
       state.timedOut = true;
       const outcome = state.dispatched ? '; the watch was sent and may have registered, check the thread' : '';
-      reject(new Error(`timed out after ${workMs / 1000}s${outcome}`));
-    }, workMs);
+      reject(new Error(`timed out after ${WORK_MS / 1000}s${outcome}`));
+    }, WORK_MS);
   });
   try {
     return await Promise.race([watch(args, { baseDir, t3Bin, state }), deadline]);

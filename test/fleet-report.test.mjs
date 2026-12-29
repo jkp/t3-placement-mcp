@@ -1,5 +1,5 @@
-import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -49,17 +49,26 @@ test('logs once and keeps retrying when coord predates fleet report --host', asy
   assert.equal(logs.length, 1);
 });
 
-test('integration: placement returns without waiting for a slow coord report of a provisioning failure', { timeout: 10_000 }, async t => {
+test('integration: placement returns while a coord report of a provisioning failure is still running', { timeout: 5_000 }, async t => {
   const failed = { id: 'failed', projectId: 'project', lastErrorCode: 'workspace_preparation_failed', updatedAt: new Date().toISOString() };
   const f = await fixture(t, { threads: [failed] });
-  const coord = join(f.root, 'coord'), called = join(f.root, 'called'), finished = join(f.root, 'finished');
-  await writeFile(coord, `#!/bin/sh\ntouch "${called}"\nsleep 1\ntouch "${finished}"\n`, { mode: 0o755 });
+  const coordCalled = Promise.withResolvers(), releaseCoord = Promise.withResolvers();
+  const server = createServer(async (req, res) => {
+    coordCalled.resolve();
+    await releaseCoord.promise;
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const coord = join(f.root, 'coord');
+  await writeFile(coord, `#!${process.execPath}\nfetch('http://127.0.0.1:${server.address().port}/').then(r => r.text());\n`, { mode: 0o755 });
   const savedCoordBin = process.env.COORD_BIN;
   process.env.COORD_BIN = coord;
-  t.after(() => { if (savedCoordBin === undefined) delete process.env.COORD_BIN; else process.env.COORD_BIN = savedCoordBin; });
+  t.after(async () => {
+    releaseCoord.resolve();
+    if (savedCoordBin === undefined) delete process.env.COORD_BIN; else process.env.COORD_BIN = savedCoordBin;
+    await new Promise(resolve => server.close(resolve));
+  });
   const result = await choose({ repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' }, f.configPath);
   assert.equal(result.status, 'selected');
-  assert.equal(existsSync(finished), false);
-  while (!existsSync(finished)) await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(existsSync(called), true);
+  await coordCalled.promise;
 });

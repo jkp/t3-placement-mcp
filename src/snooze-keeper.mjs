@@ -465,15 +465,15 @@ export function startSnoozeKeeper({
       const pendingRpcs = new Map();
       const inFlightThreads = new Set();
       const sawSnoozeEchoDuringFlight = new Set();
-      const snoozeEchoTimerByThread = new Map();
+      const waitForStreamedSnoozeByThread = new Map();
       const latestDeferredThreadById = new Map();
       const activeDispatches = new Set();
 
       const clearEchoTimer = threadId => {
-        const t = snoozeEchoTimerByThread.get(threadId);
+        const t = waitForStreamedSnoozeByThread.get(threadId);
         if (t) {
           clearTimeout(t);
-          snoozeEchoTimerByThread.delete(threadId);
+          waitForStreamedSnoozeByThread.delete(threadId);
         }
       };
 
@@ -696,7 +696,7 @@ export function startSnoozeKeeper({
             if (backoff.untilMs > nowMs) continue;
             threadBackoff.delete(threadId);
           }
-          if (inFlightThreads.has(threadId) || snoozeEchoTimerByThread.has(threadId)) {
+          if (inFlightThreads.has(threadId) || waitForStreamedSnoozeByThread.has(threadId)) {
             latestDeferredThreadById.set(threadId, byId.get(threadId));
             continue;
           }
@@ -726,13 +726,13 @@ export function startSnoozeKeeper({
                 if (pending) evaluateThreads([pending]);
               } else if (!stopped && socket.readyState === WebSocket.OPEN) {
                 const timer = setTimeout(() => {
-                  snoozeEchoTimerByThread.delete(threadId);
+                  waitForStreamedSnoozeByThread.delete(threadId);
                   const pending = latestDeferredThreadById.get(threadId);
                   latestDeferredThreadById.delete(threadId);
                   if (pending) evaluateThreads([pending]);
                 }, safeEchoWindowMs);
                 timer.unref?.();
-                snoozeEchoTimerByThread.set(threadId, timer);
+                waitForStreamedSnoozeByThread.set(threadId, timer);
               }
             } catch (err) {
               inFlightThreads.delete(threadId);
@@ -923,8 +923,8 @@ export function startSnoozeKeeper({
           socket.removeEventListener('message', onMessage);
           socket.removeEventListener('error', onError);
           socket.removeEventListener('close', onClose);
-          for (const t of snoozeEchoTimerByThread.values()) clearTimeout(t);
-          snoozeEchoTimerByThread.clear();
+          for (const t of waitForStreamedSnoozeByThread.values()) clearTimeout(t);
+          waitForStreamedSnoozeByThread.clear();
           closed = true;
           drainCurrentRenames = null;
           for (const entry of renames.values()) clearTimeout(entry.timer);

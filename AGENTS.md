@@ -11,4 +11,4 @@
 10. If coord says the store is unreachable, stop and report it. Do not work around it.
 
 ## Comments
-Code has no comments or docstrings. Names, types and structure carry the meaning. The one exception starts with `Constraint:` and names a constraint outside this code that nothing here can enforce. Tool directives stay. Text a program prints or publishes, such as `--help`, lives in code, never in a comment.
+Code has no comments or docstrings. Names, types and structure carry the meaning. The one exception starts with `Constraint:` and names a constraint outside this code that nothing here can enforce. Tool directives stay: lines a tool reads, such as `noqa`, `shellcheck disable` or `go:embed`. Text a program prints or publishes, such as `--help`, lives in code, never in a comment.
