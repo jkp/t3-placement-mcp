@@ -449,6 +449,7 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
 
   wss.on('connection', socket => {
     wsConnections += 1;
+    subRequestId = null;
     activeServerSocket = socket;
     socket.on('message', raw => {
       for (const line of String(raw).trim().split('\n')) {
@@ -556,7 +557,7 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
     baseDir: root,
     sessionFile,
     logFile,
-    heartbeatMs: 100,
+    heartbeatMs: 500,
     reconnectBaseMs: 40,
     reconnectMaxMs: 120,
     echoWindowMs: 150,
@@ -1068,12 +1069,12 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
 
   const connBeforeDead = wsConnections;
   respondToPing = false;
-  await waitFor(() => wsConnections > connBeforeDead, 2500);
+  await waitFor(() => wsConnections > connBeforeDead && subRequestId, 2500);
   respondToPing = true;
 
   const failLogsBeforeStop = logs.filter(l => l.includes('failed to snooze')).length;
   await handle.stop();
-  assert.equal(interruptReceived, true);
+  await waitFor(() => interruptReceived);
   assert.equal(httpShellCalls, shellCallsBeforeSnooze);
   assert.equal(logs.filter(l => l.includes('failed to snooze')).length, failLogsBeforeStop);
 });
