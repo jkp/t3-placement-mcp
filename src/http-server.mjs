@@ -210,8 +210,8 @@ export async function startHttpServer({
     }
   });
 
-  // Constraint: other users on a shared host reach loopback too. Node runs this synchronously on
-  // connection, so the socket closes before its HTTP parser reads a byte.
+  // Constraint: other users on a shared host reach loopback too. Node calls a 'connection' listener
+  // synchronously, so the socket closes before its HTTP parser reads a byte.
   if (peerUid) {
     server.on('connection', socket => {
       let uid;
