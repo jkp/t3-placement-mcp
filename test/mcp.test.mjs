@@ -58,6 +58,7 @@ test('end-to-end: a configured role ladder falls past a rung no host can serve, 
   assert.equal((await report()).structuredContent.recorded, true);
   const cooled = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder' } });
   assert.equal(cooled.structuredContent.status, 'unavailable');
+  assert.deepEqual(cooled.structuredContent.skipped.map(s => s.rung), config.ladders.builder);
   assert.match(cooled.structuredContent.skipped[1].reason, /launch cooldown until .*: stuck in starting/);
   const both = await client.callTool({ name: 'choose_delegate_environment', arguments: { ...base, role: 'builder', providerInstanceId: 'claudeAgent', model: 'opus' } });
   assert.equal(both.isError, true);

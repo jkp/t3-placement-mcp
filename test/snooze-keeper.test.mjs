@@ -405,6 +405,7 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   const snoozeCommands = [];
   const renameCommands = [];
   let rejectNextRename = false;
+  let rejectNextSnoozeCause = null;
   let renameReads = 0;
   let afterRenameRead;
   let holdRenameReads;
@@ -489,6 +490,12 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
             socket.send(
               JSON.stringify({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Failure', cause: 'busy' } }) + '\n',
             );
+            continue;
+          }
+          if (frame.payload.type === 'thread.snooze' && rejectNextSnoozeCause) {
+            const cause = rejectNextSnoozeCause;
+            rejectNextSnoozeCause = null;
+            socket.send(JSON.stringify({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Failure', cause } }) + '\n');
             continue;
           }
           if (frame.payload.type === 'thread.metadata.update') {
@@ -1044,6 +1051,20 @@ test('startSnoozeKeeper streams subscribeShell events, re-snoozes on live thread
   );
   await waitFor(() => snoozeCommands.length === origDispatchCount + 1, 2500);
   assert.equal(snoozeCommands[snoozeCommands.length - 1].threadId, 'mcp:launch:sub-mid-drop');
+
+  const connBeforeAuthFailure = wsConnections;
+  const authSub = makeThread({ id: 'mcp:launch:sub-auth', title: '↳ repo: Sub hit by an auth failure' });
+  snapshotThreads.push(authSub);
+  rejectNextSnoozeCause = [{ _tag: 'Fail', error: { _tag: 'Unauthorized', message: 'session no longer accepted' } }];
+  activeServerSocket.send(
+    JSON.stringify({
+      _tag: 'Chunk',
+      requestId: subRequestId,
+      values: [{ kind: 'thread.updated', sequence: 300, location: 'active', thread: { ...authSub } }],
+    }) + '\n',
+  );
+  await waitFor(() => wsConnections > connBeforeAuthFailure, 2500);
+  assert.ok(logs.some(l => l.includes('mcp:launch:sub-auth') && l.includes('Unauthorized')));
 
   const connBeforeDead = wsConnections;
   respondToPing = false;

@@ -1,9 +1,15 @@
+import { createServer } from 'node:http';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { WebSocketServer } from 'ws';
 import {
   buildWatchCommand,
   findWatch,
   hasPendingChecks,
+  main,
   parseWatchArgs,
 } from '../src/t3-pr-watch.mjs';
 
@@ -81,4 +87,41 @@ test('findWatch finds only an active, visible watch on the same PR', () => {
     assert.equal(findWatch({ pullRequests: [other] }, pr), undefined, JSON.stringify(other));
   }
   assert.equal(findWatch(undefined, pr), undefined);
+});
+
+test('integration: a session minted after the deadline dispatches no watch and is revoked', async t => {
+  const root = await mkdtemp(join(tmpdir(), 't3-pr-watch-'));
+  const bin = join(root, 'bin'), revoked = join(root, 'revoked');
+  await mkdir(bin);
+  await mkdir(join(root, 'userdata'));
+  const frames = [];
+  let closed;
+  const socketClosed = new Promise(resolve => { closed = resolve; });
+  const server = createServer((req, res) => res.end(JSON.stringify({ ticket: 'ticket' })));
+  const wss = new WebSocketServer({ server });
+  wss.on('connection', socket => {
+    socket.on('message', raw => frames.push(String(raw)));
+    socket.on('close', closed);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const savedPath = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = savedPath;
+    wss.close();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  await writeFile(join(root, 'userdata/server-runtime.json'), JSON.stringify({ origin: `http://127.0.0.1:${server.address().port}` }));
+  await writeFile(join(bin, 'gh'), `#!/bin/sh\necho '{"state":"OPEN","statusCheckRollup":[]}'\n`, { mode: 0o755 });
+  const session = JSON.stringify({ sessionId: 's1', token: 'tok', scopes: ['orchestration:read', 'orchestration:operate'] });
+  await writeFile(join(bin, 't3'), `#!/bin/sh\nif [ "$3" = revoke ]; then echo "$4" > "${revoked}"; exit 0; fi\nsleep 0.4\necho '${session}'\n`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${savedPath}`;
+
+  await assert.rejects(
+    main(['--thread', 'th', '--url', 'https://github.com/o/r/pull/1'], { baseDir: root, t3Bin: join(bin, 't3'), workMs: 100 }),
+    /timed out/,
+  );
+  await socketClosed;
+  assert.deepEqual(frames, []);
+  assert.equal((await readFile(revoked, 'utf8')).trim(), 's1');
 });

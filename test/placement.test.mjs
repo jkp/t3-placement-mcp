@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { choosePlacement, choosePlacementLadder, evaluateNicelyCandidate, DEFAULT_SCORING_CONFIG } from '../src/placement.mjs';
+import { choosePlacement, choosePlacementLadder, evaluateNicelyCandidate, quotaExhaustedUntil, DEFAULT_SCORING_CONFIG } from '../src/placement.mjs';
 import { resolveRungs } from '../src/ladders.mjs';
 
 const input = { repository: 'github.com/example/app', providerInstanceId: 'claudeAgent', model: 'opus', isolation: 'shared' };
@@ -61,6 +61,9 @@ test('a provider whose quota window is exhausted and not yet reset is skipped; r
     assert.equal(res.status === 'selected', selected, JSON.stringify({ windows, now }));
     if (!selected) assert.match(res.candidates[0].reason, /^quota exhausted until /);
   }
+  const later = new Date(8000).toISOString();
+  const twoWindows = { driver: 'claudeAgent', usageLimits: { windows: [{ id: 'primary', usedPercent: 100, resetsAt: later }, { id: 'secondary', usedPercent: 100, resetsAt: reset }] } };
+  assert.equal(quotaExhaustedUntil(twoWindows, 'opus', 1000), later);
 });
 
 test('a ladder returns the first rung with an eligible host, with its effort, and says why earlier rungs were passed over', () => {
@@ -82,6 +85,9 @@ test('a ladder returns the first rung with an eligible host, with its effort, an
   const second = run({ exclude: ['claudeAgent:m:low'], excludeFamilies: ['codex'] });
   assert.deepEqual([second.target.providerInstanceId, second.target.effort], ['antigravity', undefined]);
   assert.deepEqual(second.skipped.map(s => s.rung), ['codex:m:high', 'claudeAgent:m:medium']);
+
+  const claudeExcluded = run({ excludeFamilies: ['claude'] });
+  assert.equal(claudeExcluded.target.providerInstanceId, 'antigravity');
 
   const none = run({ exclude: ['claudeAgent:m', 'antigravity:m'] });
   assert.equal(none.status, 'unavailable');
